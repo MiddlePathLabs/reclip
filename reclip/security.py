@@ -47,12 +47,17 @@ def client_ip(request, trust_proxy):
 
     ``X-Forwarded-For`` is caller-controlled, so using it without a proxy in
     front would let anyone bypass the rate limiter by inventing addresses.
+
+    With a proxy, read the *rightmost* entry: that is the address the proxy
+    appended, so it is the peer it actually saw. Everything to its left was
+    written by the caller and can be re-invented on every request, which would
+    hand out a fresh rate-limit bucket each time if it were trusted.
     """
     if trust_proxy:
         forwarded = request.headers.get("X-Forwarded-For", "")
-        first = forwarded.split(",")[0].strip()
-        if first:
-            return first
+        last = forwarded.rsplit(",", 1)[-1].strip()
+        if last:
+            return last
     return request.remote_addr or "unknown"
 
 

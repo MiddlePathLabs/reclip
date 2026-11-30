@@ -5,7 +5,14 @@ import dataclasses
 import pytest
 
 from reclip import netguard
-from reclip.security import Auth, RateLimiter, RateLimited, Unauthorized, same_origin
+from reclip.security import (
+    Auth,
+    RateLimiter,
+    RateLimited,
+    Unauthorized,
+    client_ip,
+    same_origin,
+)
 
 KEY = "s3cret-key"
 
@@ -157,6 +164,23 @@ def test_same_origin_helper_handles_garbage():
         host = "localhost"
 
     assert same_origin(FakeRequest()) is False
+
+
+def test_forwarded_header_cannot_choose_the_rate_limit_bucket():
+    """A spoofed X-Forwarded-For must not hand out a fresh bucket per request.
+
+    Only the address the proxy appended (the rightmost entry) identifies the
+    caller; the entries to its left are whatever the client wrote.
+    """
+    class FakeRequest:
+        remote_addr = "10.0.0.5"
+
+        def __init__(self, forwarded):
+            self.headers = {"X-Forwarded-For": forwarded}
+
+    assert client_ip(FakeRequest("203.0.113.9, 198.51.100.4"), True) == "198.51.100.4"
+    assert client_ip(FakeRequest("198.51.100.4"), True) == "198.51.100.4"
+    assert client_ip(FakeRequest("203.0.113.9, 198.51.100.4"), False) == "10.0.0.5"
 
 
 # -- rate limiting --------------------------------------------------------
