@@ -6,8 +6,12 @@ services:
     ports:
       - "8899:8899"
     volumes:
+      # Media and the job database live on separate volumes: wiping downloads
+      # must never take the job history with it.
       - reclip-downloads:/app/downloads
+      - reclip-data:/app/data
     restart: unless-stopped
 
 volumes:
   reclip-downloads:
+  reclip-data:

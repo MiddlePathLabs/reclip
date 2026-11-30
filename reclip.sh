@@ -1,18 +1,15 @@
 #!/bin/bash
+# Local launcher for ReClip. Checks the tools the download engine needs, keeps
+# a virtualenv for the Python dependencies and starts the app.
 set -e
 cd "$(dirname "$0")"
 
-# Check prerequisites
-missing=""
+PYTHON="${PYTHON:-python3}"
 
-if ! command -v python3 &> /dev/null; then
+missing=""
+if ! command -v "$PYTHON" &> /dev/null; then
     missing="$missing python3"
 fi
-
-if ! command -v yt-dlp &> /dev/null; then
-    missing="$missing yt-dlp"
-fi
-
 if ! command -v ffmpeg &> /dev/null; then
     missing="$missing ffmpeg"
 fi
@@ -30,27 +27,35 @@ if [ -n "$missing" ]; then
     exit 1
 fi
 
+if ! command -v deno &> /dev/null; then
+    echo "Note: Deno was not found. YouTube support may be degraded —"
+    echo "      yt-dlp needs a JavaScript runtime to solve new challenges."
+    echo "      Install it from https://deno.com (or use the Docker image)."
+    echo ""
+fi
+
 # Set up venv and install Python deps
 if [ ! -d "venv" ]; then
     echo "Setting up virtual environment..."
-    python3 -m venv venv
-    source venv/bin/activate
-    pip install -q flask yt-dlp
+    "$PYTHON" -m venv venv
+    ./venv/bin/pip install -q --upgrade pip
+    ./venv/bin/pip install -q -r requirements.txt
 else
-    source venv/bin/activate
+    ./venv/bin/pip install -q -r requirements.txt
 fi
 
-# Keep yt-dlp fresh — sites (Instagram, Facebook, etc.) break its extractors
-# frequently, and the usual fix is simply updating yt-dlp. Skip with RECLIP_NO_UPDATE=1.
+# Keep yt-dlp fresh — sites break its extractors frequently, and the usual fix
+# is simply updating yt-dlp. Skip with RECLIP_NO_UPDATE=1.
 if [ -z "$RECLIP_NO_UPDATE" ]; then
     echo "Updating yt-dlp..."
-    pip install -q -U yt-dlp || echo "  (couldn't update yt-dlp — continuing with the installed version)"
+    ./venv/bin/pip install -q -U "yt-dlp[default]" || \
+        echo "  (couldn't update yt-dlp — continuing with the installed version)"
 fi
 
-PORT="${PORT:-8899}"
-export PORT
+PORT="${RECLIP_PORT:-8899}"
+export RECLIP_PORT="$PORT"
 
 echo ""
 echo "  ReClip is running at http://localhost:$PORT"
 echo ""
-python3 app.py
+exec ./venv/bin/python app.py

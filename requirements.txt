@@ -1,2 +1,4 @@
-flask
-yt-dlp
+flask>=3.0,<4.0
+# The [default] extra pulls in yt-dlp-ejs, which yt-dlp needs for full YouTube
+# support; Deno in the image supplies the JavaScript runtime it runs it with.
+yt-dlp[default]>=2025.11.12

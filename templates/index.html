@@ -378,6 +378,53 @@
       .controls { flex-wrap: wrap; }
       .fetch-btn { width: 100%; }
     }
+
+    /* Download progress */
+    .card-progress {
+      margin-top: 8px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.65rem;
+      color: var(--muted);
+    }
+    .progress-track {
+      flex: 1;
+      height: 4px;
+      border-radius: 2px;
+      background: var(--card-border);
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0;
+      background: var(--accent);
+      transition: width 200ms ease;
+    }
+    .progress-fill.indeterminate {
+      width: 35%;
+      animation: reclip-slide 1.2s ease-in-out infinite;
+    }
+    @keyframes reclip-slide {
+      0% { transform: translateX(-100%); }
+      100% { transform: translateX(320%); }
+    }
+    .progress-text { min-width: 54px; text-align: right; }
+
+    .card-cancel-btn {
+      background: none;
+      border: 1.5px solid var(--card-border);
+      color: var(--muted);
+      border-radius: 7px;
+      padding: 5px 12px;
+      font-family: 'DM Mono', monospace;
+      font-size: 0.7rem;
+      cursor: pointer;
+      transition: all 0.2s;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .card-cancel-btn:hover { color: var(--error); border-color: var(--error); }
   </style>
 </head>
 <body>
@@ -410,15 +457,22 @@
   <script>
     let currentFormat = 'video';
     let cardData = [];
+    const pollers = new Map();
+    let runId = 0;
 
     function setFormat(btn) {
       document.querySelectorAll('.pill').forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
       currentFormat = btn.dataset.format;
+      cardData.forEach((card, idx) => {
+        if (card.thumbnail !== undefined && card.status !== 'loading') renderCard(idx);
+      });
     }
 
     function parseUrls(text) {
-      return [...new Set(text.split(/[\s,]+/).map(u => u.trim()).filter(u => u.startsWith('http')))];
+      return [...new Set(
+        text.split(/[\s,]+/).map(u => u.trim()).filter(u => u.startsWith('http'))
+      )];
     }
 
     function fmtDur(s) {
@@ -428,59 +482,121 @@
       return `${m}:${sec.toString().padStart(2, '0')}`;
     }
 
+    function fmtBytes(n) {
+      if (n === null || n === undefined) return '';
+      const units = ['B', 'KB', 'MB', 'GB'];
+      let value = n, unit = 0;
+      while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++; }
+      return `${value.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`;
+    }
+
     function esc(s) {
       const d = document.createElement('div');
-      d.textContent = s;
+      d.textContent = s == null ? '' : String(s);
       return d.innerHTML;
     }
 
+    // For attribute and inline-handler contexts, where esc() alone is not
+    // enough because a quote would end the attribute early.
+    function escAttr(s) {
+      return esc(s).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
     function friendlyError(err) {
-      if (err.includes('Unsupported URL')) return 'This URL is not supported';
-      if (err.includes('Video unavailable')) return 'Video is unavailable or private';
-      if (err.includes('Private video')) return 'This video is private';
-      if (err.includes('HTTP Error 403')) return 'Access denied by the platform';
-      if (err.includes('HTTP Error 404')) return 'Video not found';
-      if (err.includes('copyright')) return 'Video blocked due to copyright';
-      if (err.includes('geo')) return 'Video not available in your region';
-      if (err.includes('timed out') || err.includes('Timed out')) return 'Request timed out — try again';
-      if (err.includes('network') || err.includes('Network')) return 'Network error — check your connection';
-      return err.length > 80 ? err.slice(0, 80) + '...' : err;
+      const text = err || '';
+      if (text.includes('Unsupported URL')) return 'This URL is not supported';
+      if (text.includes('Video unavailable')) return 'Video is unavailable or private';
+      if (text.includes('Private video')) return 'This video is private';
+      if (text.includes('HTTP Error 403')) return 'Access denied by the platform';
+      if (text.includes('HTTP Error 412')) return 'The platform blocked this request — try a cookies file';
+      if (text.includes('HTTP Error 404')) return 'Video not found';
+      if (text.includes('copyright')) return 'Video blocked due to copyright';
+      if (text.includes('geo')) return 'Video not available in your region';
+      if (text.includes('stalled')) return 'Download stalled — resume to continue';
+      if (text.toLowerCase().includes('timed out')) return 'Timed out — resume to continue';
+      if (text.includes('Only http')) return 'Only http and https links are supported';
+      if (text.includes('network') || text.includes('Network')) return 'Network error — check your connection';
+      return text.length > 80 ? text.slice(0, 80) + '...' : text;
+    }
+
+    // YouTube playlists and channel "show" pages expand to their entries; a
+    // bare ?list= on another host must not trigger a playlist probe.
+    function isPlaylistUrl(link) {
+      try {
+        const url = new URL(link);
+        const youtube = /(^|\.)youtube\.com$/.test(url.hostname);
+        const shortLink = url.hostname === 'youtu.be';
+        return ((youtube || shortLink) && Boolean(url.searchParams.get('list'))) ||
+          (youtube && /^\/show\/[^/]+\/?$/.test(url.pathname));
+      } catch {
+        return false;
+      }
     }
 
     document.getElementById('urls').addEventListener('keydown', e => {
       if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); go(); }
     });
 
+    document.getElementById('cards').addEventListener('click', event => {
+      const target = event.target.closest('[data-action]');
+      if (!target) return;
+      const idx = Number(target.dataset.idx);
+      const action = target.dataset.action;
+      if (action === 'pick') pickFormat(idx, target.dataset.formatId);
+      else if (action === 'download') dlCard(idx);
+      else if (action === 'resume') dlCard(idx, { resume: true });
+      else if (action === 'cancel') cancelCard(idx);
+      else if (action === 'save') saveCard(idx);
+      else if (action === 'download-all') dlAll();
+    });
+
     async function go() {
       const urls = parseUrls(document.getElementById('urls').value);
       if (!urls.length) return;
 
+      const myRun = ++runId;
       const btn = document.getElementById('goBtn');
       const container = document.getElementById('cards');
       btn.disabled = true;
       btn.textContent = 'Loading...';
       container.innerHTML = '';
       cardData = [];
+      pollers.forEach(iv => clearInterval(iv));
+      pollers.clear();
 
-      // Check if youtube playlist URL
+      const playlistErrors = new Map();
       for (let i = 0; i < urls.length; i++) {
-        if (urls[i].includes('list=')) {
+        if (!isPlaylistUrl(urls[i])) continue;
+        const playlistUrl = urls[i];
+        try {
           const res = await fetch('/api/playlist', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url: urls[i] }),
+            body: JSON.stringify({ url: playlistUrl }),
           });
           const data = await res.json();
-          if (data.urls) {
-            // replace playlist URL with individual video URLs
-            urls.splice(i, 1, ...data.urls);
+          if (!res.ok || !Array.isArray(data.urls) || !data.urls.length) {
+            throw new Error(data.error || 'Could not load playlist');
           }
+          urls.splice(i, 1, ...data.urls);
+          // Skip the entries we just inserted so their own ?list= parameter
+          // cannot expand them again and fan out into more subprocesses.
+          i += data.urls.length - 1;
+        } catch (err) {
+          playlistErrors.set(playlistUrl, err.message || 'Could not load playlist');
         }
       }
+
+      if (myRun !== runId) return;
 
       for (let i = 0; i < urls.length; i++) {
         const url = urls[i];
         const idx = cardData.length;
+        if (playlistErrors.has(url)) {
+          cardData.push({ url, status: 'info-error', error: playlistErrors.get(url) });
+          renderCard(idx);
+          continue;
+        }
         cardData.push({ url, status: 'loading' });
         renderCard(idx);
 
@@ -491,7 +607,8 @@
             body: JSON.stringify({ url }),
           });
           const data = await res.json();
-          if (data.error) {
+          if (myRun !== runId) return;
+          if (!res.ok || data.error) {
             cardData[idx] = { ...cardData[idx], status: 'info-error', error: data.error };
           } else {
             cardData[idx] = {
@@ -506,17 +623,26 @@
             };
           }
         } catch (err) {
+          if (myRun !== runId) return;
           cardData[idx] = { ...cardData[idx], status: 'info-error', error: err.message };
         }
         renderCard(idx);
       }
 
-      if (cardData.filter(c => c.status === 'ready').length > 1) {
-        renderDownloadAll();
-      }
-
+      if (myRun !== runId) return;
+      renderDownloadAll();
       btn.disabled = false;
       btn.textContent = 'Fetch';
+    }
+
+    function thumbHtmlFor(card) {
+      if (currentFormat === 'audio') {
+        return `<div class="no-thumb" style="color:var(--accent)"><svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="5 3 19 12 5 21 5 3"/></svg></div>`;
+      }
+      if (card.thumbnail) {
+        return `<img src="${escAttr(card.thumbnail)}" alt="" referrerpolicy="no-referrer" loading="lazy">`;
+      }
+      return `<div class="no-thumb"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="20" rx="2"/><circle cx="8" cy="8" r="1.5"/><path d="m21 15-5-5L5 21"/></svg></div>`;
     }
 
     function renderCard(idx) {
@@ -529,7 +655,6 @@
         document.getElementById('cards').appendChild(el);
       }
 
-      // Loading skeleton
       if (c.status === 'loading') {
         el.className = 'card';
         el.innerHTML = `
@@ -542,7 +667,6 @@
         return;
       }
 
-      // Error state
       if (c.status === 'info-error') {
         el.className = 'card card-error';
         el.innerHTML = `
@@ -560,57 +684,84 @@
         return;
       }
 
-      // Ready / downloading / done / error states
       el.className = 'card';
       const isAudio = currentFormat === 'audio';
 
-      let thumbHtml;
-      if (isAudio) {
-        thumbHtml = `<div class="no-thumb" style="color:var(--accent)"><svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="5 3 19 12 5 21 5 3"/></svg></div>`;
-      } else if (c.thumbnail) {
-        thumbHtml = `<img src="${c.thumbnail}" alt="">`;
-      } else {
-        thumbHtml = `<div class="no-thumb"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="20" rx="2"/><circle cx="8" cy="8" r="1.5"/><path d="m21 15-5-5L5 21"/></svg></div>`;
-      }
-
       let qualityChips = '';
-      if (!isAudio && c.formats && c.formats.length > 1) {
-        qualityChips = c.formats.map(f =>
-          `<button class="q-chip${f.id === c.selectedFormatId ? ' active' : ''}" onclick="pickFormat(${idx}, '${f.id}')">${f.label}</button>`
-        ).join('');
+      if (!isAudio && c.formats && c.formats.length > 1 && c.status === 'ready') {
+        qualityChips = c.formats.map(f => {
+          const active = f.id === c.selectedFormatId ? ' active' : '';
+          const hint = f.compatible === false ? ' title="This codec may not play everywhere"' : '';
+          return `<button class="q-chip${active}" data-action="pick" data-idx="${idx}" ` +
+            `data-format-id="${escAttr(f.id)}"${hint}>${esc(f.label)}</button>`;
+        }).join('');
       }
 
       let actionHtml = '';
       if (c.status === 'ready') {
-        actionHtml = `<button class="card-dl-btn" onclick="dlCard(${idx})">Download</button>${qualityChips}`;
+        actionHtml = `<button class="card-dl-btn" data-action="download" data-idx="${idx}">Download</button>${qualityChips}`;
       } else if (c.status === 'downloading') {
-        actionHtml = `<span class="card-status downloading"><span class="spin"></span> Downloading...</span>`;
+        actionHtml = `<span class="card-status downloading"><span class="spin"></span> ${esc(c.stageLabel || 'Downloading...')}</span>` +
+          `<button class="card-cancel-btn" data-action="cancel" data-idx="${idx}">Cancel</button>`;
       } else if (c.status === 'done') {
-        actionHtml = `<button class="card-dl-btn done" onclick="saveCard(${idx})">Save</button>
-          <span class="card-status done">${esc(c.filename || '')}</span>`;
+        actionHtml = `<button class="card-dl-btn done" data-action="save" data-idx="${idx}">Save</button>` +
+          `<span class="card-status done">${esc(c.filename || '')}</span>`;
       } else if (c.status === 'error') {
-        actionHtml = `<button class="card-dl-btn" onclick="dlCard(${idx})">Retry</button>
-          <span class="card-status error">${esc(friendlyError(c.error || 'Download failed'))}</span>`;
+        const resumeLabel = c.canResume ? 'Resume' : 'Retry';
+        const resumeAction = c.canResume ? 'resume' : 'download';
+        actionHtml = `<button class="card-dl-btn" data-action="${resumeAction}" data-idx="${idx}">${resumeLabel}</button>` +
+          `<span class="card-status error">${esc(friendlyError(c.error || 'Download failed'))}</span>`;
       }
 
       el.innerHTML = `
-        <div class="card-thumb">${thumbHtml}</div>
+        <div class="card-thumb">${thumbHtmlFor(c)}</div>
         <div class="card-body">
           <div class="card-title">${esc(c.title || 'Untitled')}</div>
           <div class="card-meta">${esc(c.uploader)}${c.duration ? ' · ' + fmtDur(c.duration) : ''}</div>
           <div class="card-actions">${actionHtml}</div>
+          ${c.status === 'downloading' ? `
+          <div class="card-progress" id="prog-${idx}">
+            <div class="progress-track"><div class="progress-fill"></div></div>
+            <span class="progress-text"></span>
+          </div>` : ''}
         </div>
       `;
+
+      if (c.status === 'downloading') updateProgress(idx);
+    }
+
+    // Progress updates touch only the bar, so the thumbnail is not re-requested
+    // on every poll tick.
+    function updateProgress(idx) {
+      const wrap = document.getElementById(`prog-${idx}`);
+      if (!wrap) return;
+      const progress = cardData[idx].progress || {};
+      const fill = wrap.querySelector('.progress-fill');
+      const text = wrap.querySelector('.progress-text');
+      if (!fill || !text) return;
+
+      if (progress.percent === null || progress.percent === undefined) {
+        fill.classList.add('indeterminate');
+        fill.style.width = '';
+        text.textContent = progress.speed_bps ? fmtBytes(progress.speed_bps) + '/s' : '';
+        return;
+      }
+      fill.classList.remove('indeterminate');
+      fill.style.width = `${Math.max(0, Math.min(100, progress.percent))}%`;
+      const speed = progress.speed_bps ? ' · ' + fmtBytes(progress.speed_bps) + '/s' : '';
+      text.textContent = `${Math.round(progress.percent)}%${speed}`;
     }
 
     function renderDownloadAll() {
       const existing = document.getElementById('dl-all-bar');
       if (existing) existing.remove();
+      const ready = cardData.filter(c => c.status === 'ready').length;
+      if (ready < 2) return;
 
       const bar = document.createElement('div');
       bar.id = 'dl-all-bar';
       bar.className = 'dl-all-bar';
-      bar.innerHTML = `<button class="dl-all-btn" onclick="dlAll()">Download All</button>`;
+      bar.innerHTML = `<button class="dl-all-btn" data-action="download-all" data-idx="0">Download All (${ready})</button>`;
       document.getElementById('cards').appendChild(bar);
     }
 
@@ -619,27 +770,33 @@
       renderCard(idx);
     }
 
-    async function dlCard(idx) {
+    async function startDownload(idx, resume) {
       const c = cardData[idx];
       c.status = 'downloading';
       c.error = null;
+      c.progress = null;
+      c.canResume = false;
+      c.stageLabel = 'Starting...';
       renderCard(idx);
 
+      const endpoint = resume ? `/api/jobs/${c.jobId}/resume` : '/api/download';
+      const body = resume ? {} : {
+        url: c.url,
+        format: currentFormat,
+        format_id: c.selectedFormatId,
+        playlist_index: c.playlistIndex || undefined,
+      };
+
       try {
-        const res = await fetch('/api/download', {
+        const res = await fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            url: c.url,
-            format: currentFormat,
-            format_id: c.selectedFormatId,
-            title: c.title || '',
-          }),
+          body: JSON.stringify(body),
         });
         const data = await res.json();
-        if (data.error) {
+        if (!res.ok || data.error) {
           c.status = 'error';
-          c.error = data.error;
+          c.error = data.error || 'Could not start the download';
           renderCard(idx);
           return;
         }
@@ -652,31 +809,67 @@
       }
     }
 
+    function dlCard(idx, options) {
+      return startDownload(idx, Boolean(options && options.resume));
+    }
+
     function pollCard(idx) {
       const c = cardData[idx];
+      const existing = pollers.get(idx);
+      if (existing) clearInterval(existing);
+
       const iv = setInterval(async () => {
         try {
           const res = await fetch(`/api/status/${c.jobId}`);
           const data = await res.json();
-          if (data.status === 'done') {
+          if (!res.ok || !data.state) {
             clearInterval(iv);
+            pollers.delete(idx);
+            c.status = 'error';
+            c.error = data.error || 'Lost download state on server';
+            renderCard(idx);
+            return;
+          }
+          c.progress = data.progress || null;
+          c.canResume = data.can_resume;
+          if (data.state === 'completed') {
+            clearInterval(iv);
+            pollers.delete(idx);
             c.status = 'done';
             c.filename = data.filename;
             renderCard(idx);
             saveCard(idx);
-          } else if (data.status === 'error') {
+          } else if (data.state === 'failed' || data.state === 'cancelled') {
             clearInterval(iv);
+            pollers.delete(idx);
             c.status = 'error';
-            c.error = data.error;
+            c.error = data.error || 'Download failed';
             renderCard(idx);
+          } else {
+            if (data.state === 'processing') c.stageLabel = 'Processing...';
+            else if (data.state === 'cancelling') c.stageLabel = 'Cancelling...';
+            else c.stageLabel = 'Downloading...';
+            updateProgress(idx);
           }
         } catch {
           clearInterval(iv);
+          pollers.delete(idx);
           c.status = 'error';
           c.error = 'Lost connection to server';
           renderCard(idx);
         }
       }, 1000);
+      pollers.set(idx, iv);
+    }
+
+    async function cancelCard(idx) {
+      const c = cardData[idx];
+      if (!c.jobId) return;
+      try {
+        await fetch(`/api/jobs/${c.jobId}/cancel`, { method: 'POST' });
+      } catch {
+        /* the poller reports the outcome */
+      }
     }
 
     function saveCard(idx) {
@@ -691,13 +884,10 @@
     async function dlAll() {
       const btn = document.querySelector('.dl-all-btn');
       if (btn) { btn.disabled = true; btn.textContent = 'Downloading...'; }
-
-      for (let i = 0; i < cardData.length; i++) {
-        if (cardData[i].status === 'ready') {
-          await dlCard(i);
-        }
-      }
-
+      cardData
+        .map((card, idx) => ({ card, idx }))
+        .filter(({ card }) => card.status === 'ready')
+        .forEach(({ idx }) => dlCard(idx));
       if (btn) { btn.disabled = false; btn.textContent = 'Download All'; }
     }
   </script>

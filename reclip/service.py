@@ -1,0 +1,530 @@
+"""Job orchestration: the only thing that turns a request into a download.
+
+One job owns one directory under ``downloads/.incoming/<job_id>`` so that a
+partial file, its ``.part`` siblings and its post-processing temporaries are
+all isolated to that job. A finished file is moved out of that directory into
+``downloads/`` in one atomic rename, which is what makes "resumable" and
+"finished" distinguishable on disk.
+
+Cancelling and failing never delete the incoming directory: that is exactly
+what a later resume needs.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from . import filenames, plan as plan_module, ytdlp
+from .errors import Conflict, InvalidRequest, NotFound, ReclipError
+from .process import ProcessCancelled
+from .store import DELETABLE_STATES, RESUMABLE_STATES, JobStore
+
+log = logging.getLogger(__name__)
+
+INCOMING_DIRNAME = ".incoming"
+PROGRESS_MIN_INTERVAL = 0.75
+STALE_ATTEMPT_GRACE = 2.0
+
+PUBLIC_FIELDS = (
+    "title", "uploader", "duration", "format_choice", "size_bytes",
+    "created_at", "finished_at", "playlist_index",
+)
+
+
+def new_job_id():
+    return uuid.uuid4().hex
+
+
+def task_dirname(job_id):
+    return f"{INCOMING_DIRNAME}/{job_id}"
+
+
+class JobService:
+    """Coordinates the store, the engine and one worker thread per job."""
+
+    def __init__(self, settings, store: JobStore):
+        self.settings = settings
+        self.store = store
+        self._lock = threading.RLock()
+        self._threads: dict[str, threading.Thread] = {}
+        self._cancel: dict[str, threading.Event] = {}
+        self._authors: dict[str, str | None] = {}
+
+    # -- lifecycle --------------------------------------------------------
+    def recover(self):
+        recovered = self.store.recover()
+        if recovered:
+            log.info("marked %d job(s) interrupted after restart", len(recovered))
+        return recovered
+
+    def shutdown(self, timeout=15.0):
+        """Ask every worker to stop and wait for the children to die."""
+        with self._lock:
+            events = list(self._cancel.values())
+            threads = list(self._threads.values())
+        for event in events:
+            event.set()
+        deadline = time.monotonic() + timeout
+        for thread in threads:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            thread.join(timeout=remaining)
+
+    # -- paths ------------------------------------------------------------
+    def incoming_dir(self, job_id):
+        return self.settings.download_dir / INCOMING_DIRNAME / job_id
+
+    def incoming_root(self):
+        return self.settings.download_dir / INCOMING_DIRNAME
+
+    def file_path(self, job_id):
+        """Return the absolute path of a finished job's media file."""
+        job = self.store.get(job_id)
+        if job is None:
+            raise NotFound("Job not found")
+        relative = job.get("final_relpath")
+        if job.get("state") != "completed" or not relative:
+            raise NotFound("File not ready")
+        root = self.settings.download_dir.resolve()
+        candidate = (root / relative).resolve()
+        if candidate != root and root in candidate.parents and candidate.is_file():
+            return candidate
+        raise NotFound("File is no longer available")
+
+    # -- queries ----------------------------------------------------------
+    def status(self, job_id):
+        job = self.store.get(job_id)
+        if job is None:
+            raise NotFound("Job not found")
+        return public_job(job)
+
+    def list(self, limit=50, cursor=None):
+        jobs, next_cursor = self.store.list(limit=limit, cursor=cursor)
+        return [public_job(job) for job in jobs], next_cursor
+
+    # -- creation ---------------------------------------------------------
+    def create(self, payload, *, author=None):
+        """Validate a request, pin its plan and start the download."""
+        url = ytdlp.validate_url(payload.get("url"))
+        format_choice = _format_choice(payload)
+        requested = payload.get("format_id") or None
+        if requested is not None:
+            try:
+                requested = plan_module.validate_format_id(requested)
+            except plan_module.PlanError as exc:
+                raise InvalidRequest(str(exc)) from None
+        playlist_item = _playlist_item(payload)
+
+        info = ytdlp.fetch_info(self.settings, url)
+        entry = _select_entry(info, playlist_item)
+        try:
+            resolved = plan_module.resolve_plan(
+                url, format_choice, requested, info=entry, playlist_index=playlist_item
+            )
+        except plan_module.PlanError as exc:
+            raise InvalidRequest(str(exc)) from None
+
+        job_id = new_job_id()
+        job = self.store.create(
+            job_id,
+            source_url=url,
+            title=_text(entry.get("title"))[:500],
+            uploader=_text(entry.get("uploader"))[:200],
+            duration=_duration(entry.get("duration")),
+            format_choice=format_choice,
+            requested_format_id=requested,
+            playlist_index=playlist_item,
+            plan=resolved,
+        )
+        self._authors[job_id] = author
+        self._start(job_id)
+        return public_job(job)
+
+    def resume(self, job_id):
+        """Restart a stopped job, reusing whatever is already on disk."""
+        job = self.store.get(job_id)
+        if job is None:
+            raise NotFound("Job not found")
+        if job["state"] not in RESUMABLE_STATES:
+            raise Conflict(f"Job is {job['state']} and cannot be resumed")
+
+        stored = job.get("plan_json")
+        if not stored:
+            raise Conflict("Job has no stored plan; start a new download")
+
+        info = ytdlp.fetch_info(self.settings, job["source_url"])
+        entry = _select_entry(info, job.get("playlist_index"))
+        try:
+            current = plan_module.resolve_plan(
+                job["source_url"],
+                job["format_choice"],
+                job.get("requested_format_id"),
+                info=entry,
+                playlist_index=job.get("playlist_index"),
+            )
+            plan_module.validate_resume(stored, current)
+        except plan_module.PlanError as exc:
+            raise Conflict(str(exc)) from None
+
+        self.store.update(job_id, plan_json=current)
+        self._start(job_id)
+        return self.status(job_id)
+
+    def restart(self, job_id):
+        """Discard partial media and download the same plan again."""
+        job = self.store.get(job_id)
+        if job is None:
+            raise NotFound("Job not found")
+        if job["state"] not in RESUMABLE_STATES:
+            raise Conflict(f"Job is {job['state']} and cannot be restarted")
+        self._clear_incoming(job_id)
+        return self.resume(job_id)
+
+    def cancel(self, job_id):
+        job = self.store.get(job_id)
+        if job is None:
+            raise NotFound("Job not found")
+        if job["state"] not in {"preparing", "downloading", "processing"}:
+            raise Conflict(f"Job is {job['state']} and cannot be cancelled")
+
+        with self._lock:
+            event = self._cancel.get(job_id)
+        self.store.set_state(job_id, "cancelling")
+        if event is None:
+            # No live worker (another process owned it); settle it directly.
+            self.store.finish(job_id, "cancelled", error_code="cancelled",
+                              error_message="Cancelled")
+        else:
+            event.set()
+        return self.status(job_id)
+
+    def delete(self, job_id):
+        job = self.store.get(job_id)
+        if job is None:
+            raise NotFound("Job not found")
+        if job["state"] not in DELETABLE_STATES:
+            raise Conflict(f"Job is {job['state']} and cannot be deleted")
+        if not self.store.begin_delete(job_id):
+            raise Conflict("Job state changed while deleting")
+        try:
+            self._remove_job_files(job)
+        finally:
+            self.store.finish_delete(job_id)
+        self._authors.pop(job_id, None)
+        return {"job_id": job_id, "state": "deleted"}
+
+    # -- worker -----------------------------------------------------------
+    def _start(self, job_id):
+        with self._lock:
+            existing = self._threads.get(job_id)
+            if existing is not None and existing.is_alive():
+                raise Conflict("Job is already running")
+            # Move out of the previous terminal state before the worker runs so
+            # that callers never observe a stale status after resume/restart.
+            self.store.set_state(job_id, "preparing")
+            event = threading.Event()
+            self._cancel[job_id] = event
+            thread = threading.Thread(
+                target=self._work, args=(job_id, event), name=f"reclip-job-{job_id}",
+                daemon=True,
+            )
+            self._threads[job_id] = thread
+        thread.start()
+
+    def _work(self, job_id, cancel_event):
+        try:
+            self._run(job_id, cancel_event)
+        except BaseException:  # never let a worker die silently
+            log.exception("unhandled failure while running job %s", job_id)
+            try:
+                self.store.finish(
+                    job_id, "failed",
+                    error_code="internal_error",
+                    error_message="Internal download error",
+                )
+            except Exception:  # pragma: no cover - database is gone
+                log.exception("could not record failure for job %s", job_id)
+        finally:
+            with self._lock:
+                self._threads.pop(job_id, None)
+                self._cancel.pop(job_id, None)
+
+    def _run(self, job_id, cancel_event):
+        job = self.store.get(job_id)
+        if job is None:
+            return
+        resolved = job.get("plan_json")
+        if not resolved:
+            self.store.finish(job_id, "failed", error_code="invalid_plan",
+                              error_message="Download plan is missing")
+            return
+
+        attempt_no = self.store.begin_attempt(job_id)
+        if attempt_no is None:
+            return
+
+        progress_writer = _ProgressWriter(self.store, job_id)
+        task_dir = self.incoming_dir(job_id)
+        task_dir.mkdir(parents=True, exist_ok=True)
+        playlist_item = job.get("playlist_index")
+
+        try:
+            self.store.set_state(job_id, "downloading")
+            outcome = ytdlp.run_download(
+                self.settings,
+                resolved,
+                task_dir,
+                on_event=progress_writer.handle,
+                cancel_event=cancel_event,
+                playlist_item=playlist_item,
+            )
+        except ProcessCancelled:
+            self.store.finish_attempt(job_id, attempt_no, "cancelled")
+            self.store.finish(job_id, "cancelled", error_code="cancelled",
+                              error_message="Cancelled")
+            return
+        except ReclipError as exc:
+            self.store.finish_attempt(job_id, attempt_no, "failed")
+            self.store.finish(job_id, "failed", error_code=exc.code,
+                              error_message=_clip(exc.message))
+            return
+        except Exception:
+            log.exception("download attempt failed for job %s", job_id)
+            self.store.finish_attempt(job_id, attempt_no, "failed")
+            self.store.finish(job_id, "failed", error_code="internal_error",
+                              error_message="Internal download error")
+            return
+
+        if outcome.exit_code != 0:
+            self.store.finish_attempt(job_id, attempt_no, "failed", outcome.exit_code)
+            self.store.finish(
+                job_id, "failed",
+                error_code="download_failed",
+                error_message=_clip(outcome.error_message or "Download failed"),
+            )
+            return
+
+        self.store.set_state(job_id, "processing")
+        try:
+            final = self._finalize(job_id, task_dir, outcome.reported_path,
+                                   resolved["format_choice"])
+        except ReclipError as exc:
+            self.store.finish_attempt(job_id, attempt_no, "failed", outcome.exit_code)
+            self.store.finish(job_id, "failed", error_code=exc.code,
+                              error_message=_clip(exc.message))
+            return
+
+        self.store.finish_attempt(job_id, attempt_no, "completed", outcome.exit_code)
+        self.store.finish(
+            job_id, "completed",
+            final_relpath=final["relative_path"],
+            filename=final["filename"],
+            size_bytes=final["size_bytes"],
+            error_code=None,
+            error_message=None,
+        )
+
+    # -- finalising -------------------------------------------------------
+    def _finalize(self, job_id, task_dir, reported_path, format_choice):
+        """Move the produced media into place and describe it."""
+        job = self.store.get(job_id)
+        source = _resolve_output(task_dir, reported_path, format_choice)
+        extension = source.suffix.lower()
+        target_name = f"{job_id}{extension}"
+        root = self.settings.download_dir.resolve()
+        target = root / target_name
+
+        try:
+            shutil.move(str(source), str(target))
+        except OSError as exc:
+            raise ReclipError(f"Could not store the download: {exc.strerror}",
+                              code="storage_error") from None
+
+        shutil.rmtree(task_dir, ignore_errors=True)
+        size = target.stat().st_size
+        if size <= 0:
+            target.unlink(missing_ok=True)
+            raise ReclipError("Downloaded file is empty", code="empty_file")
+
+        try:
+            filename = filenames.build_filename(
+                job.get("title"), job_id, extension,
+                max_chars=self.settings.filename_max_chars,
+                max_bytes=self.settings.filename_max_bytes,
+            )
+        except filenames.InvalidFilename:
+            filename = f"{job_id}{extension}"
+
+        return {
+            "relative_path": target_name,
+            "filename": filename,
+            "size_bytes": size,
+        }
+
+    # -- cleanup ----------------------------------------------------------
+    def _clear_incoming(self, job_id):
+        shutil.rmtree(self.incoming_dir(job_id), ignore_errors=True)
+
+    def _remove_job_files(self, job):
+        self._clear_incoming(job["job_id"])
+        relative = job.get("final_relpath")
+        if relative:
+            root = self.settings.download_dir.resolve()
+            candidate = (root / relative).resolve()
+            if candidate != root and root in candidate.parents:
+                candidate.unlink(missing_ok=True)
+
+
+class _ProgressWriter:
+    """Persists progress snapshots, throttled to one write per interval."""
+
+    def __init__(self, store, job_id, interval=PROGRESS_MIN_INTERVAL):
+        self.store = store
+        self.job_id = job_id
+        self.interval = interval
+        self._last_write = 0.0
+        self._last_value = None
+
+    def handle(self, event):
+        from . import progress as progress_module
+
+        now = time.time()
+        kind = event.get("kind")
+        if kind == "download":
+            value = progress_module.normalize_download(event.get("data"), now)
+        elif kind == "postprocess":
+            value = progress_module.normalize_postprocess(event.get("data"), now)
+        else:
+            return
+
+        terminal = value.get("status") in {"finished", "error"}
+        if not terminal and now - self._last_write < self.interval:
+            return
+        if value == self._last_value:
+            return
+        self._last_write = now
+        self._last_value = value
+        try:
+            self.store.update(self.job_id, progress_json=value)
+        except Exception:  # progress is best effort; never fail a download for it
+            log.debug("could not persist progress for %s", self.job_id)
+
+
+def _resolve_output(task_dir, reported_path, format_choice):
+    """Find the media file a download produced, inside the task directory."""
+    root = Path(task_dir).resolve()
+
+    if reported_path:
+        candidate = Path(reported_path)
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        candidate = candidate.resolve(strict=False)
+        if root not in candidate.parents:
+            raise ReclipError("Downloaded file is outside the task directory",
+                              code="invalid_output")
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            return candidate
+
+    expected = ".mp3" if format_choice == "audio" else ".mp4"
+    candidates = [
+        path for path in root.rglob("*")
+        if path.is_file()
+        and path.suffix.lower() == expected
+        and path.suffix.lower() not in {".part", ".ytdl", ".tmp"}
+    ]
+    if not candidates:
+        raise ReclipError("Download finished but no media file was produced",
+                          code="missing_output")
+    return max(candidates, key=lambda path: path.stat().st_size)
+
+
+def _select_entry(info, playlist_item):
+    if playlist_item is None:
+        return info.info
+    index = playlist_item - 1
+    if 0 <= index < len(info.entries):
+        return info.entries[index]
+    return info.info
+
+
+def _text(value):
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _duration(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if value >= 0 else None
+
+
+def _clip(message, limit=500):
+    text = " ".join(str(message or "").split())
+    return text[:limit]
+
+
+MAX_PLAYLIST_ITEM = 1000
+
+
+def _format_choice(payload):
+    choice = payload.get("format", "video")
+    if not isinstance(choice, str):
+        raise InvalidRequest("Invalid format")
+    choice = choice.strip().lower()
+    aliases = {"video": "video", "audio": "audio", "mp4": "video", "mp3": "audio"}
+    if choice not in aliases:
+        raise InvalidRequest("Unsupported format; use video or audio")
+    return aliases[choice]
+
+
+def _playlist_item(payload):
+    raw = payload.get("playlist_index")
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        raise InvalidRequest("Invalid playlist index")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise InvalidRequest("Invalid playlist index") from None
+    if value < 1 or value > MAX_PLAYLIST_ITEM:
+        raise InvalidRequest("Invalid playlist index")
+    return value
+
+
+def public_job(job):
+    """The job shape the API and the CLI expose."""
+    state = job["state"]
+    item = {
+        "job_id": job["job_id"],
+        "status": _status_of(state),
+        "state": state,
+        "error": job.get("error_message"),
+        "error_code": job.get("error_code"),
+        "filename": job.get("filename"),
+        "progress": job.get("progress_json"),
+        "can_resume": state in RESUMABLE_STATES,
+        "can_cancel": state in {"preparing", "downloading", "processing"},
+    }
+    for name in PUBLIC_FIELDS:
+        item[name] = job.get(name)
+    if state == "completed":
+        item["download_url"] = f"/api/file/{job['job_id']}"
+    return item
+
+
+def _status_of(state):
+    """Map the internal state onto the original three-value status contract."""
+    if state in {"preparing", "downloading", "processing", "cancelling"}:
+        return "downloading"
+    if state == "completed":
+        return "done"
+    if state == "deleted":
+        return "deleted"
+    return "error"

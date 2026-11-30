@@ -1,9 +1,15 @@
 .git
 .gitignore
+.github
 downloads
+data
+venv
+.venv
 __pycache__
 *.pyc
 *.pyo
+.pytest_cache
+tests
 README.md
 LICENSE
 docker-compose.yml
@@ -11,5 +17,6 @@ Dockerfile
 .dockerignore
 .env
 .env.*
+cookies.txt
 .vscode
 .idea
