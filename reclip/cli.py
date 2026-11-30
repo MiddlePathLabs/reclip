@@ -95,7 +95,7 @@ def cmd_download(args, settings):
             probe = ytdlp.fetch_info(settings, url)
             payload["format_id"] = _quality_format_id(probe.info, args.quality)
         try:
-            job = service.create(payload, author="cli", title_override=args.name)
+            job = service.create(payload, title_override=args.name)
         except ReclipError as exc:
             failures += 1
             results.append({"url": url, "error": exc.message, "code": exc.code})
@@ -240,10 +240,14 @@ def main(argv=None):
         try:
             guard.acquire()
         except RuntimeLockError as exc:
-            print(f"{exc}. Stop the server first, or use --data-dir.", file=sys.stderr)
+            print(f"{exc}. Stop the server first, or use another --data-dir.",
+                  file=sys.stderr)
             return 1
         try:
             return args.func(args, settings)
+        except ReclipError as exc:
+            print(f"error: {exc.message}", file=sys.stderr)
+            return 1
         finally:
             guard.close()
 

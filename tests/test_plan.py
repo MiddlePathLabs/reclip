@@ -105,7 +105,7 @@ def test_resume_rejects_a_changed_format_choice(sample_info):
         plan.validate_resume(first, second)
 
 
-def test_resume_rejects_a_changed_source(sample_info):
+def test_resume_ignores_url_text_and_uses_resource_identity(sample_info):
     first = plan.resolve_plan("https://example.com/v", "video", None, info=sample_info)
     second = plan.resolve_plan("https://example.com/other", "video", None, info=sample_info)
     plan.validate_resume(first, second)  # identity is extractor+video id, not the URL text

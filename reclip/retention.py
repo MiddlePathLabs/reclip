@@ -18,6 +18,8 @@ import time
 log = logging.getLogger(__name__)
 
 COMPLETED = "completed"
+# Grace period before an unreferenced file in the download root is removed.
+STRAY_GRACE_SECONDS = 300.0
 
 
 class RetentionSweeper:
@@ -34,11 +36,9 @@ class RetentionSweeper:
         result = {"expired": 0, "bytes_freed": 0, "quota_exceeded": False}
         now = self.clock()
 
-        completed = [job for job in self._completed_jobs() if job.get("final_relpath")]
-
         if self.settings.retention_hours:
             cutoff = now - self.settings.retention_hours * 3600
-            for job in completed:
+            for job in self._completed_jobs():
                 finished = job.get("finished_at") or job.get("created_at") or 0
                 if finished < cutoff:
                     freed = self._expire(job)
@@ -47,12 +47,11 @@ class RetentionSweeper:
                         result["bytes_freed"] += freed
 
         if self.settings.max_storage_bytes:
-            remaining = [
-                job for job in self._completed_jobs() if job.get("final_relpath")
-            ]
+            # Oldest first, so the quota behaves like an LRU of finished media,
+            # and over the *whole* set rather than a page of it.
+            remaining = self._completed_jobs()
             total = sum(self._size_of(job) for job in remaining)
-            # Oldest first, so the quota behaves like an LRU of finished media.
-            for job in sorted(remaining, key=lambda item: item.get("finished_at") or 0):
+            for job in remaining:
                 if total <= self.settings.max_storage_bytes:
                     break
                 freed = self._expire(job)
@@ -63,13 +62,12 @@ class RetentionSweeper:
                     result["quota_exceeded"] = True
 
         result["orphans"] = self._clean_orphans()
+        result["stray_files"] = self._clean_stray_files()
         return result
 
     def storage_usage(self):
         """Bytes currently used by completed media and by resumable partials."""
-        completed = sum(
-            self._size_of(job) for job in self._completed_jobs() if job.get("final_relpath")
-        )
+        completed = sum(self._size_of(job) for job in self._completed_jobs())
         partial = 0
         incoming = self.settings.download_dir / ".incoming"
         if incoming.is_dir():
@@ -114,8 +112,7 @@ class RetentionSweeper:
                 )
 
     def _completed_jobs(self):
-        jobs, _cursor = self.store.list(limit=200, states=(COMPLETED,))
-        return jobs
+        return self.store.completed_with_media()
 
     def _size_of(self, job):
         path = self._path_of(job.get("final_relpath"))
@@ -139,10 +136,21 @@ class RetentionSweeper:
         return candidate if candidate.is_file() else None
 
     def _expire(self, job):
-        """Delete a completed job's media but keep its row for the history."""
+        """Delete a completed job's media, keeping its row for the history.
+
+        The row is re-read first: a snapshot taken at the start of the sweep can
+        be stale, and deleting the working directory of a job that has since
+        been resumed would destroy exactly the partial file a resume needs.
+        """
+        current = self.store.get(job["job_id"])
+        if current is None or current["state"] != COMPLETED:
+            return 0
+        if current.get("final_relpath") != job.get("final_relpath"):
+            return 0
+
         freed = 0
         for field in ("final_relpath", "thumbnail_relpath"):
-            path = self._path_of(job.get(field))
+            path = self._path_of(current.get(field))
             if path is None:
                 continue
             try:
@@ -151,10 +159,9 @@ class RetentionSweeper:
             except OSError:
                 log.warning("could not remove %s", path)
                 continue
-            freed += size if field == "final_relpath" else 0
-        self.store.expire(job["job_id"])
-        shutil.rmtree(self.settings.download_dir / ".incoming" / job["job_id"],
-                      ignore_errors=True)
+            if field == "final_relpath":
+                freed += size
+        self.store.expire(current["job_id"])
         return freed
 
     def _clean_orphans(self):
@@ -174,8 +181,42 @@ class RetentionSweeper:
             removed += 1
         return removed
 
-    def reset_partials(self, job_ids):
-        """Delete partial media for the given jobs (used by an explicit restart)."""
-        for job_id in job_ids:
-            shutil.rmtree(self.settings.download_dir / ".incoming" / job_id,
-                          ignore_errors=True)
+    def _clean_stray_files(self):
+        """Remove media in the download root that no job row references.
+
+        A crash between the finalising rename and the database write would
+        otherwise leave a complete file that nothing will ever serve, delete or
+        account for. Files younger than the grace period are left alone so a
+        download that is mid-rename is never touched.
+        """
+        root = self.settings.download_dir
+        if not root.is_dir():
+            return 0
+        now = self.clock()
+        removed = 0
+        for path in root.iterdir():
+            if not path.is_file():
+                continue
+            stem = path.stem
+            if stem.endswith("-thumb"):
+                stem = stem[: -len("-thumb")]
+            job_id = stem.split(".")[0]
+            if len(job_id) != 32:
+                continue
+            try:
+                if now - path.stat().st_mtime < STRAY_GRACE_SECONDS:
+                    continue
+            except OSError:
+                continue
+            job = self.store.get(job_id)
+            referenced = job is not None and path.name in {
+                job.get("final_relpath"), job.get("thumbnail_relpath"),
+            }
+            if referenced:
+                continue
+            try:
+                path.unlink()
+                removed += 1
+            except OSError:
+                log.warning("could not remove stray file %s", path)
+        return removed

@@ -230,15 +230,43 @@ class JobStore:
         ))
         return self.get(job_id)
 
+    def transition(self, job_id, from_states, state, **fields):
+        """Move a job to *state* only if it is currently in *from_states*.
+
+        Returns True when the transition was applied. Conditional transitions
+        are what keep a cancel that races completion from overwriting a finished
+        job, and a finished job from overwriting a cancel.
+        """
+        if state not in STATES:
+            raise JobStoreError(f"Unknown job state {state!r}")
+        allowed = tuple(from_states)
+        if not allowed:
+            raise JobStoreError("A transition needs at least one source state")
+        unknown = set(fields) - _WRITABLE
+        if unknown:
+            raise JobStoreError(f"Refusing to write unknown job fields: {sorted(unknown)}")
+        assignments = "".join(f", {name}=?" for name in fields)
+        params = [_to_row_value(name, fields[name]) for name in fields]
+        placeholders = ",".join("?" * len(allowed))
+        return self._write(lambda conn: conn.execute(
+            f"UPDATE jobs SET state=?{assignments}, updated_at=? "
+            f"WHERE job_id=? AND state IN ({placeholders})",
+            (state, *params, time.time(), job_id, *allowed),
+        ).rowcount == 1)
+
     def set_state(self, job_id, state, **fields):
         if state not in STATES:
             raise JobStoreError(f"Unknown job state {state!r}")
         return self.update(job_id, state=state, **fields)
 
-    def finish(self, job_id, state, **fields):
+    def finish(self, job_id, state, *, only_from=None, **fields):
         """Move a job into a terminal state and stamp its finish time."""
         if state not in TERMINAL_STATES:
             raise JobStoreError(f"{state!r} is not a terminal state")
+        if only_from is not None:
+            return self.transition(
+                job_id, tuple(only_from), state, finished_at=time.time(), **fields
+            )
         return self.update(job_id, state=state, finished_at=time.time(), **fields)
 
     # -- attempts ---------------------------------------------------------
@@ -314,7 +342,8 @@ class JobStore:
 
     def count_active(self):
         rows = self._read(
-            "SELECT COUNT(*) AS n FROM jobs WHERE state IN (?,?,?)", tuple(ACTIVE_STATES)
+            "SELECT COUNT(*) AS n FROM jobs WHERE state IN (?,?,?,?)",
+            (*ACTIVE_STATES, "cancelling"),
         )
         return int(rows[0]["n"]) if rows else 0
 
@@ -323,6 +352,23 @@ class JobStore:
             "SELECT * FROM jobs WHERE state IN (?,?,?,?)",
             (*ACTIVE_STATES, "cancelling"),
         )
+        return [_from_row(row) for row in rows]
+
+    def completed_with_media(self):
+        """Every completed job that still references a file, oldest first.
+
+        Deliberately unpaged: the retention quota has to see the whole set, or
+        it under-counts usage and silently stops enforcing once a page fills up.
+        """
+        rows = self._read(
+            "SELECT * FROM jobs WHERE state='completed' AND final_relpath IS NOT NULL "
+            "ORDER BY finished_at ASC, created_at ASC"
+        )
+        return [_from_row(row) for row in rows]
+
+    def deleting_jobs(self):
+        """Jobs whose deletion was interrupted, to be finished at startup."""
+        rows = self._read("SELECT * FROM jobs WHERE state='deleting'")
         return [_from_row(row) for row in rows]
 
     def terminal_jobs_older_than(self, cutoff):

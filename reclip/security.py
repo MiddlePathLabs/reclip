@@ -76,9 +76,10 @@ def same_origin(request):
 class Auth:
     """API-key authentication with a signed session cookie for browsers."""
 
-    def __init__(self, api_key, *, max_age=604800):
+    def __init__(self, api_key, *, max_age=604800, secure=False):
         self.api_key = api_key or None
         self.max_age = max_age
+        self.secure = secure
         self._serializer = None
         if self.api_key:
             secret = hashlib.sha256(self.api_key.encode("utf-8")).hexdigest()
@@ -131,7 +132,7 @@ class Auth:
             max_age=self.max_age,
             httponly=True,
             samesite="Lax",
-            secure=False,
+            secure=self.secure,
             path="/",
         )
         return True

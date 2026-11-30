@@ -27,10 +27,12 @@ def _build():
     settings.ensure_directories()
 
     guard = RuntimeGuard(settings.runtime_lock_path)
-    guard.acquire()
+    epoch = guard.acquire()
 
     store = JobStore(settings.db_path)
     store.initialize()
+    # Recorded so an operator can tell which boot of the machine wrote the rows.
+    store.meta_set("runtime_epoch", epoch)
 
     service = JobService(settings, store)
     service.recover()

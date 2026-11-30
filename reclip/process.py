@@ -232,7 +232,10 @@ def run_streaming(cmd, on_line, *, deadlines=None, cancel_event=None, label="pro
 
             time.sleep(0.05)
 
-        reader.join(timeout=5)
+        # The child has exited, so its pipe is closed and the reader only has to
+        # drain what is already buffered. Allow generous time for a large
+        # backlog so a slow callback is not mistaken for a stuck process.
+        reader.join(timeout=30)
         if reader.is_alive():
             require_stopped()
 

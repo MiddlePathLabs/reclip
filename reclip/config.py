@@ -182,6 +182,7 @@ class Settings:
     rate_window: float
     allow_private_hosts: bool
     session_max_age: int
+    cookie_secure: bool
 
     # Deployment-level yt-dlp options; never client supplied.
     cookies_file: Path | None
@@ -289,6 +290,7 @@ def load_settings() -> Settings:
         rate_window=_float("RATE_WINDOW", 60.0, minimum=1.0),
         allow_private_hosts=_flag("ALLOW_PRIVATE_HOSTS", False),
         session_max_age=_int("SESSION_MAX_AGE", 604800, minimum=60),
+        cookie_secure=_flag("COOKIE_SECURE", False),
         cookies_file=cookies_file,
         proxy=_env("proxy"),
         user_agent=_env("user_agent"),

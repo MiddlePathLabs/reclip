@@ -193,6 +193,7 @@ All settings are environment variables.
 | `RECLIP_COOKIES_FILE` | unset | Netscape `cookies.txt` for authenticated sites |
 | `RECLIP_PROXY` | unset | Proxy passed to yt-dlp |
 | `RECLIP_WRITE_THUMBNAILS` | `true` | Cache thumbnails for the history list |
+| `RECLIP_COOKIE_SECURE` | `false` | Mark the session cookie `Secure` (set it behind HTTPS) |
 | `RECLIP_HISTORY_LIMIT` | `100` | Entries returned by the history endpoint |
 | `RECLIP_YTDLP_BIN` | unset | Use a specific yt-dlp executable |
 | `RECLIP_NO_UPDATE` | unset | Skip the yt-dlp upgrade in the launcher/container |

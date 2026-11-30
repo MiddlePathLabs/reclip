@@ -87,7 +87,7 @@ def test_unsupported_format_is_rejected(client, fake_engine):
 def test_download_runs_to_completion(client, fake_engine, settings):
     response = client.post("/api/download", json={"url": "https://example.com/v",
                                                   "format": "video"})
-    assert response.status_code == 202
+    assert response.status_code == 200
     job_id = response.get_json()["job_id"]
     final = _wait(client, job_id)
     assert final["state"] == "completed"

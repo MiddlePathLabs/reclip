@@ -76,7 +76,8 @@ def create_app(settings, service: JobService | None = None, store: JobStore | No
         service.recover()
     app.config["RECLIP_SERVICE"] = service
     app.config["RECLIP_STORE"] = store or service.store
-    app.config["RECLIP_AUTH"] = Auth(settings.api_key, max_age=settings.session_max_age)
+    app.config["RECLIP_AUTH"] = Auth(settings.api_key, max_age=settings.session_max_age,
+              secure=settings.cookie_secure)
     app.config["RECLIP_LIMITER"] = RateLimiter(settings.rate_limit, settings.rate_window)
     sweeper = RetentionSweeper(settings, app.config["RECLIP_STORE"])
     app.config["RECLIP_RETENTION"] = sweeper
@@ -139,6 +140,19 @@ def _security_headers(response):
     return response
 
 
+def _should_rate_limit(path, method):
+    """Rate-limit the operations that cost something, not status polling.
+
+    A single downloading card polls its status once a second and "Download All"
+    opens several at once, so counting reads would throttle the UI's own
+    traffic and surface as a failed download. Reads here are cheap database
+    lookups or one file stream; the expensive work all arrives as a POST.
+    """
+    if path.startswith("/api/") and method not in SAFE_METHODS:
+        return True
+    return False
+
+
 def _register_guards(app):
     app.after_request(_security_headers)
 
@@ -157,7 +171,7 @@ def _register_guards(app):
             if not auth.is_authenticated(request):
                 raise Unauthorized("Authentication required")
 
-        if request.path.startswith("/api/"):
+        if _should_rate_limit(request.path, request.method):
             limiter.check((client_ip(request, settings.trust_proxy), request.method))
         return None
 
@@ -234,8 +248,8 @@ def _register_routes(app):
     def start_download():
         data = _payload()
         checked_url(data.get("url"))
-        job = svc().create(data, author=client_ip(request, cfg().trust_proxy))
-        return jsonify(job), 202
+        job = svc().create(data)
+        return jsonify(job)
 
     @app.get("/api/status/<job_id>")
     def check_status(job_id):
@@ -306,10 +320,10 @@ def _register_routes(app):
             payload = dict(base, url=raw)
             try:
                 checked_url(raw)
-                jobs.append({"url": raw, **svc().create(payload, author=request.remote_addr)})
+                jobs.append({"url": raw, **svc().create(payload)})
             except ReclipError as exc:
                 jobs.append({"url": raw, "error": exc.message, "code": exc.code})
-        return jsonify({"jobs": jobs}), 202
+        return jsonify({"jobs": jobs})
 
 
 def _job_id(value):

@@ -197,17 +197,63 @@ def test_zero_limit_disables_the_limiter():
 
 
 def test_http_429_includes_retry_after(settings, store, service):
+    """Expensive operations are throttled; the UI's polling is not.
+
+    Counting status polls against the budget used to make two parallel
+    downloads throttle the UI's own poller and flip cards into an error state.
+    """
     from reclip.web import create_app
 
     config = dataclasses.replace(settings, rate_limit=2, api_key=None)
     app = create_app(config, service=service, store=store, start_sweeper=False)
     app.config.update(TESTING=True)
     with app.test_client() as client:
-        assert client.get("/api/history").status_code == 200
-        assert client.get("/api/history").status_code == 200
-        response = client.get("/api/history")
+        # Reads never consume the budget, however many arrive.
+        for _ in range(10):
+            assert client.get("/api/history").status_code == 200
+
+        # Mutations do, and answer with a usable Retry-After.
+        assert client.post("/api/download", json={}).status_code == 400
+        assert client.post("/api/download", json={}).status_code == 400
+        response = client.post("/api/download", json={})
         assert response.status_code == 429
         assert int(response.headers["Retry-After"]) >= 1
+
+
+def test_status_polling_never_throttles_a_download(settings, store, service, monkeypatch):
+    """A downloading card polls once a second; that must not trip the limit."""
+    from reclip.web import create_app
+    from reclip.ytdlp import ProbeResult
+    from reclip import service as service_module
+    from reclip.ytdlp import DownloadOutcome
+
+    info = {"id": "x", "extractor_key": "F", "title": "T",
+            "formats": [{"format_id": "18", "height": 360, "vcodec": "avc1",
+                         "acodec": "mp4a", "ext": "mp4"}]}
+    monkeypatch.setattr(service_module.ytdlp, "fetch_info",
+                        lambda s, u: ProbeResult(info=info, entries=[info]))
+
+    def run_download(settings, plan, task_dir, *, on_event, cancel_event=None,
+                     playlist_item=None):
+        target = task_dir / "media.mp4"
+        target.write_bytes(b"\x00" * 8)
+        on_event({"kind": "final", "path": str(target)})
+        return DownloadOutcome(0, str(target), None)
+
+    monkeypatch.setattr(service_module.ytdlp, "run_download", run_download)
+
+    config = dataclasses.replace(settings, rate_limit=5, api_key=None)
+    app = create_app(config, service=service, store=store, start_sweeper=False)
+    app.config.update(TESTING=True)
+    with app.test_client() as client:
+        job_id = client.post("/api/download", json={"url": "https://example.com/v"}).get_json()["job_id"]
+        seen = set()
+        for _ in range(20):
+            response = client.get(f"/api/status/{job_id}")
+            assert response.status_code == 200, "polling was throttled"
+            seen.add(response.get_json()["state"])
+            if "completed" in seen:
+                break
 
 
 # -- SSRF -----------------------------------------------------------------

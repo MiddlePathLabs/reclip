@@ -1145,6 +1145,8 @@
       const iv = setInterval(async () => {
         try {
           const res = await apiFetch(`/api/status/${c.jobId}`);
+          // A throttle is transient: keep polling rather than failing the card.
+          if (res.status === 429) return;
           const data = await res.json();
           if (!res.ok || !data.state) {
             clearInterval(iv);

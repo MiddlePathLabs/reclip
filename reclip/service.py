@@ -13,23 +13,27 @@ what a later resume needs.
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import threading
 import time
 import uuid
 from pathlib import Path
 
-from . import filenames, plan as plan_module, ytdlp
+from . import filenames, netguard, plan as plan_module, ytdlp
 from .errors import Conflict, InvalidRequest, NotFound, ReclipError, Unavailable
 from .queues import BoundedExecutor, QueueFull
 from .process import ProcessCancelled
-from .store import DELETABLE_STATES, RESUMABLE_STATES, JobStore
+from .store import ACTIVE_STATES, DELETABLE_STATES, RESUMABLE_STATES, JobStore
 
 log = logging.getLogger(__name__)
 
 INCOMING_DIRNAME = ".incoming"
 PROGRESS_MIN_INTERVAL = 0.75
-STALE_ATTEMPT_GRACE = 2.0
+# States a job may hold while a download attempt owns a child process.
+PROCESSING_STATES = ("processing",)
+# States a cancelling job may be in when its worker gives up.
+CANCELLING_STATES = ("cancelling",)
 
 PUBLIC_FIELDS = (
     "title", "uploader", "duration", "format_choice", "size_bytes",
@@ -43,6 +47,15 @@ def new_job_id():
 
 def task_dirname(job_id):
     return f"{INCOMING_DIRNAME}/{job_id}"
+
+
+def _guard(url, settings):
+    """Refuse a target inside the network before any engine touches it.
+
+    Applied here rather than only in the HTTP routes so that resume, restart and
+    the CLI cannot bypass it.
+    """
+    return netguard.check_target(url, allow_private=settings.allow_private_hosts)
 
 
 def _stored_file(download_dir, relative):
@@ -72,7 +85,6 @@ class JobService:
         self._lock = threading.RLock()
         self._active: set[str] = set()
         self._cancel: dict[str, threading.Event] = {}
-        self._authors: dict[str, str | None] = {}
         self._downloads = download_pool or BoundedExecutor(
             "download",
             workers=settings.max_downloads,
@@ -86,29 +98,61 @@ class JobService:
 
     # -- lifecycle --------------------------------------------------------
     def recover(self):
+        """Settle whatever the previous process left half-done."""
         recovered = self.store.recover()
         if recovered:
             log.info("marked %d job(s) interrupted after restart", len(recovered))
+        finished = self._finish_pending_deletes()
+        if finished:
+            log.info("finished %d interrupted deletion(s)", finished)
         return recovered
 
+    def _finish_pending_deletes(self):
+        """Complete deletions that a crash interrupted before the row settled."""
+        count = 0
+        for job in self.store.deleting_jobs():
+            try:
+                self._remove_job_files(job)
+            finally:
+                self.store.finish_delete(job["job_id"])
+            count += 1
+        return count
+
     def shutdown(self, timeout=15.0):
-        """Ask every worker to stop and wait for the children to die."""
+        """Stop accepting work, stop the children, and settle the job rows.
+
+        Queued work never starts, so it has to be recorded as cancelled here;
+        otherwise a row would sit in ``preparing`` (or ``cancelling``) with
+        nothing left to move it until the next startup.
+        """
         with self._lock:
             events = list(self._cancel.values())
         for event in events:
             event.set()
-        # stop accepting new work first, then let the running children be killed
         self._downloads.shutdown(timeout=timeout)
         self._metadata.shutdown(timeout=min(timeout, 5.0))
+
+        for job in self.store.active_jobs():
+            state = job["state"]
+            target = "cancelled" if state == "cancelling" else "interrupted"
+            message = "Cancelled" if target == "cancelled" else "Interrupted by shutdown"
+            self.store.finish(
+                job["job_id"], target, only_from=(state,),
+                error_code=target, error_message=message,
+            )
 
     # -- metadata ---------------------------------------------------------
     def probe(self, url):
         """Fetch metadata through the bounded pool."""
-        return self._bounded_metadata(lambda: ytdlp.fetch_info(self.settings, url))
+        return self._bounded_metadata(
+            lambda: ytdlp.fetch_info(self.settings, _guard(url, self.settings))
+        )
 
     def expand(self, url):
         """Expand a playlist through the bounded pool."""
-        return self._bounded_metadata(lambda: ytdlp.fetch_playlist(self.settings, url))
+        return self._bounded_metadata(
+            lambda: ytdlp.fetch_playlist(self.settings, _guard(url, self.settings))
+        )
 
     def _bounded_metadata(self, task):
         try:
@@ -178,7 +222,7 @@ class JobService:
         return path
 
     # -- creation ---------------------------------------------------------
-    def create(self, payload, *, author=None, title_override=None):
+    def create(self, payload, *, title_override=None):
         """Validate a request, pin its plan and start the download."""
         url = ytdlp.validate_url(payload.get("url"))
         export_format = _export_format(payload)
@@ -199,7 +243,13 @@ class JobService:
         except plan_module.PlanError as exc:
             raise InvalidRequest(str(exc)) from None
 
-        title = _text(title_override) or _text(entry.get("title"))
+        # An explicit name wins, then a client-supplied title (which the original
+        # API accepted), then the title the site reports.
+        title = (
+            _text(title_override)
+            or _text(payload.get("title"))
+            or _text(entry.get("title"))
+        )
         job_id = new_job_id()
         job = self.store.create(
             job_id,
@@ -212,22 +262,27 @@ class JobService:
             playlist_index=playlist_item,
             plan=resolved,
         )
-        self._authors[job_id] = author
+
         self._start(job_id)
         return public_job(job)
 
     def resume(self, job_id):
-        """Restart a stopped job, reusing whatever is already on disk."""
+        """Continue a stopped job, reusing whatever is already on disk."""
         job = self.store.get(job_id)
         if job is None:
             raise NotFound("Job not found")
         if job["state"] not in RESUMABLE_STATES:
             raise Conflict(f"Job is {job['state']} and cannot be resumed")
+        current = self._validated_plan(job)
+        self.store.update(job_id, plan_json=current)
+        self._start(job_id)
+        return self.status(job_id)
 
+    def _validated_plan(self, job):
+        """Re-resolve the stored plan and confirm the source has not changed."""
         stored = job.get("plan_json")
         if not stored:
             raise Conflict("Job has no stored plan; start a new download")
-
         info = self.probe(job["source_url"])
         entry = _select_entry(info, job.get("playlist_index"))
         try:
@@ -241,10 +296,7 @@ class JobService:
             plan_module.validate_resume(stored, current)
         except plan_module.PlanError as exc:
             raise Conflict(str(exc)) from None
-
-        self.store.update(job_id, plan_json=current)
-        self._start(job_id)
-        return self.status(job_id)
+        return current
 
     def restart(self, job_id):
         """Discard partial media and download the same plan again."""
@@ -253,23 +305,34 @@ class JobService:
             raise NotFound("Job not found")
         if job["state"] not in RESUMABLE_STATES:
             raise Conflict(f"Job is {job['state']} and cannot be restarted")
+        # Validate the plan *before* discarding anything: if the source changed,
+        # resume() refuses, and destroying the partial first would have thrown
+        # away the only copy for no reason.
+        plan = self._validated_plan(job)
         self._clear_incoming(job_id)
-        return self.resume(job_id)
+        self.store.update(job_id, plan_json=plan)
+        self._start(job_id)
+        return self.status(job_id)
 
     def cancel(self, job_id):
         job = self.store.get(job_id)
         if job is None:
             raise NotFound("Job not found")
-        if job["state"] not in {"preparing", "downloading", "processing"}:
-            raise Conflict(f"Job is {job['state']} and cannot be cancelled")
+
+        # Claim the cancel atomically. A plain read-then-write loses to a worker
+        # that finishes in the same window, which would leave the row in
+        # "cancelling" with nothing left to settle it.
+        if not self.store.transition(job_id, ACTIVE_STATES, "cancelling"):
+            current = self.store.get(job_id)
+            state = current["state"] if current else "unknown"
+            raise Conflict(f"Job is {state} and cannot be cancelled")
 
         with self._lock:
             event = self._cancel.get(job_id)
-        self.store.set_state(job_id, "cancelling")
         if event is None:
-            # No live worker (another process owned it); settle it directly.
-            self.store.finish(job_id, "cancelled", error_code="cancelled",
-                              error_message="Cancelled")
+            # No live worker owns it (another process had it); settle directly.
+            self.store.finish(job_id, "cancelled", only_from=("cancelling",),
+                              error_code="cancelled", error_message="Cancelled")
         else:
             event.set()
         return self.status(job_id)
@@ -286,7 +349,7 @@ class JobService:
             self._remove_job_files(job)
         finally:
             self.store.finish_delete(job_id)
-        self._authors.pop(job_id, None)
+
         return {"job_id": job_id, "state": "deleted"}
 
     # -- worker -----------------------------------------------------------
@@ -357,7 +420,11 @@ class JobService:
         playlist_item = job.get("playlist_index")
 
         try:
-            self.store.set_state(job_id, "downloading")
+            # Claim the transition rather than asserting it: a cancel that
+            # arrived while the child was starting must win, not be overwritten.
+            if not self.store.transition(job_id, ("preparing",), "downloading"):
+                self.store.finish_attempt(job_id, attempt_no, "cancelled")
+                return
             outcome = ytdlp.run_download(
                 self.settings,
                 resolved,
@@ -368,42 +435,46 @@ class JobService:
             )
         except ProcessCancelled:
             self.store.finish_attempt(job_id, attempt_no, "cancelled")
-            self.store.finish(job_id, "cancelled", error_code="cancelled",
-                              error_message="Cancelled")
+            self.store.finish(job_id, "cancelled", only_from=CANCELLING_STATES,
+                              error_code="cancelled", error_message="Cancelled")
             return
         except ReclipError as exc:
             self.store.finish_attempt(job_id, attempt_no, "failed")
-            self.store.finish(job_id, "failed", error_code=exc.code,
-                              error_message=_clip(exc.message))
+            self.store.finish(job_id, "failed", only_from=ACTIVE_STATES,
+                              error_code=exc.code, error_message=_clip(exc.message))
             return
         except Exception:
             log.exception("download attempt failed for job %s", job_id)
             self.store.finish_attempt(job_id, attempt_no, "failed")
-            self.store.finish(job_id, "failed", error_code="internal_error",
+            self.store.finish(job_id, "failed", only_from=ACTIVE_STATES,
+                              error_code="internal_error",
                               error_message="Internal download error")
             return
 
         if outcome.exit_code != 0:
             self.store.finish_attempt(job_id, attempt_no, "failed", outcome.exit_code)
             self.store.finish(
-                job_id, "failed",
+                job_id, "failed", only_from=ACTIVE_STATES,
                 error_code="download_failed",
                 error_message=_clip(outcome.error_message or "Download failed"),
             )
             return
 
-        self.store.set_state(job_id, "processing")
+        if not self.store.transition(job_id, ("downloading",), "processing"):
+            # Cancelled between the last output line and here.
+            self.store.finish_attempt(job_id, attempt_no, "cancelled", outcome.exit_code)
+            return
         try:
             final = self._finalize(job_id, task_dir, outcome.reported_path, resolved)
         except ReclipError as exc:
             self.store.finish_attempt(job_id, attempt_no, "failed", outcome.exit_code)
-            self.store.finish(job_id, "failed", error_code=exc.code,
-                              error_message=_clip(exc.message))
+            self.store.finish(job_id, "failed", only_from=PROCESSING_STATES,
+                              error_code=exc.code, error_message=_clip(exc.message))
             return
 
         self.store.finish_attempt(job_id, attempt_no, "completed", outcome.exit_code)
         self.store.finish(
-            job_id, "completed",
+            job_id, "completed", only_from=PROCESSING_STATES,
             final_relpath=final["relative_path"],
             filename=final["filename"],
             size_bytes=final["size_bytes"],
@@ -423,7 +494,18 @@ class JobService:
         target = root / target_name
 
         try:
-            shutil.move(str(source), str(target))
+            # The atomic rename is what makes "finished" trustworthy, so insist
+            # on it rather than letting shutil.move silently fall back to a
+            # copy when the two paths are on different filesystems.
+            if os.stat(source).st_dev != os.stat(root).st_dev:
+                raise ReclipError(
+                    "The download directory and its temporary files must be on the "
+                    "same filesystem",
+                    code="storage_error",
+                )
+            os.replace(source, target)
+        except ReclipError:
+            raise
         except OSError as exc:
             raise ReclipError(f"Could not store the download: {exc.strerror}",
                               code="storage_error") from None

@@ -98,6 +98,27 @@ def main():
         sys.stdout.write("ERROR: connection reset\n")
         return 1
 
+    if mode == "slow":
+        # A healthy download that outlives a short preparation budget: progress
+        # keeps arriving, so it must never be judged by the prepare deadline.
+        steps = int(os.environ.get("FAKE_YTDLP_STEPS", "6"))
+        delay = float(os.environ.get("FAKE_YTDLP_STEP_DELAY", "0.5"))
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        for step in range(1, steps + 1):
+            _emit(PROGRESS, {
+                "status": "downloading",
+                "downloaded_bytes": size * step // steps,
+                "total_bytes": size,
+                "speed": 1024.0,
+                "eta": 1,
+            })
+            time.sleep(delay)
+        with open(path, "wb") as handle:
+            handle.write(b"\x00" * size)
+        _emit(PROGRESS, {"status": "finished", "downloaded_bytes": size, "total_bytes": size})
+        _emit(FINAL, path)
+        return 0
+
     offset = 0
     if mode == "resume":
         part = path + ".part"

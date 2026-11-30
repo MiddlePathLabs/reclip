@@ -309,9 +309,19 @@ def run_download(settings, resolved_plan, task_dir, *, on_event, cancel_event=No
     errors = []
     outcome = {"path": None}
 
+    deadlines = Deadlines(
+        prepare=settings.prepare_timeout,
+        idle=settings.idle_timeout,
+        process=settings.process_timeout,
+        attempt=settings.attempt_timeout,
+    )
+
     def on_line(line):
         event = progress_module.parse_line(line)
         if event is not None:
+            # Advance the phase budgets, or a long but healthy download would
+            # still be judged against the (short) preparation deadline.
+            deadlines.observe(event)
             if event["kind"] == "final":
                 outcome["path"] = event["path"]
             on_event(event)
@@ -319,13 +329,6 @@ def run_download(settings, resolved_plan, task_dir, *, on_event, cancel_event=No
         message = progress_module.error_lines(line)
         if message:
             errors.append(message)
-
-    deadlines = Deadlines(
-        prepare=settings.prepare_timeout,
-        idle=settings.idle_timeout,
-        process=settings.process_timeout,
-        attempt=settings.attempt_timeout,
-    )
 
     try:
         exit_code = run_streaming(
