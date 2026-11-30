@@ -105,6 +105,33 @@ def _choice(name, default, allowed):
     return value
 
 
+_BYTE_UNITS = {"": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3, "t": 1024 ** 4}
+
+
+def _optional_bytes(name):
+    """Parse a size such as ``500``, ``500MB`` or ``2G``; empty means no limit."""
+    raw = _env(name)
+    if raw is None:
+        return None
+    text = raw.strip().lower().rstrip("b")
+    unit = text[-1] if text and text[-1] in _BYTE_UNITS else ""
+    number = text[:-1] if unit else text
+    try:
+        value = float(number)
+    except ValueError:
+        raise ConfigError(f"{_ENV_PREFIX}{name} must be a size such as 500MB, got {raw!r}") from None
+    if value < 0:
+        raise ConfigError(f"{_ENV_PREFIX}{name} must not be negative")
+    return int(value * _BYTE_UNITS[unit])
+
+
+def _optional_float(name, *, minimum=0.0):
+    raw = _env(name)
+    if raw is None:
+        return None
+    return _float(name, None, minimum=minimum)
+
+
 @dataclass(frozen=True)
 class Settings:
     """Immutable view of the configuration the process was started with."""
@@ -140,6 +167,21 @@ class Settings:
 
     # History and retention.
     history_limit: int
+
+    # Concurrency and resource limits.
+    max_downloads: int
+    max_probes: int
+    max_storage_bytes: int | None
+    retention_hours: float | None
+    sweep_interval: float
+
+    # Access control.
+    api_key: str | None
+    trust_proxy: bool
+    rate_limit: int
+    rate_window: float
+    allow_private_hosts: bool
+    session_max_age: int
 
     # Deployment-level yt-dlp options; never client supplied.
     cookies_file: Path | None
@@ -236,6 +278,17 @@ def load_settings() -> Settings:
         filename_max_bytes=_int("FILENAME_MAX_BYTES", 180, minimum=32, maximum=255),
         write_thumbnails=_flag("WRITE_THUMBNAILS", True),
         history_limit=_int("HISTORY_LIMIT", 100, minimum=1, maximum=1000),
+        max_downloads=_int("MAX_DOWNLOADS", 3, minimum=1, maximum=32),
+        max_probes=_int("MAX_PROBES", 4, minimum=1, maximum=32),
+        max_storage_bytes=_optional_bytes("MAX_STORAGE_BYTES"),
+        retention_hours=_optional_float("RETENTION_HOURS", minimum=0.1),
+        sweep_interval=_float("SWEEP_INTERVAL", 300.0, minimum=10.0),
+        api_key=_env("API_KEY") or None,
+        trust_proxy=_flag("TRUST_PROXY", False),
+        rate_limit=_int("RATE_LIMIT", 120, minimum=0, maximum=100000),
+        rate_window=_float("RATE_WINDOW", 60.0, minimum=1.0),
+        allow_private_hosts=_flag("ALLOW_PRIVATE_HOSTS", False),
+        session_max_age=_int("SESSION_MAX_AGE", 604800, minimum=60),
         cookies_file=cookies_file,
         proxy=_env("proxy"),
         user_agent=_env("user_agent"),

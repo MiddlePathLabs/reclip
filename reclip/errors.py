@@ -28,6 +28,17 @@ class InvalidRequest(ReclipError):
     code = "invalid_request"
 
 
+class ExtractionFailed(InvalidRequest):
+    """yt-dlp could not make sense of the URL the caller supplied.
+
+    This is a 400, not a 500: the request was well formed but the target could
+    not be processed. The original API answered 400 here too, so clients that
+    already handle that keep working.
+    """
+
+    code = "extraction_failed"
+
+
 class NotFound(ReclipError):
     """The requested job, attempt or file does not exist."""
 

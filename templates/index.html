@@ -148,6 +148,32 @@
       letter-spacing: 0.02em;
     }
 
+    /* Login panel, shown only when the server requires a key */
+    .login {
+      border: 1.5px solid var(--card-border);
+      border-radius: var(--radius);
+      background: var(--card);
+      padding: 14px 16px;
+      margin-bottom: 16px;
+    }
+    .login-hint { font-size: 0.72rem; color: var(--muted); margin-bottom: 10px; }
+    .login-row { display: flex; gap: 8px; }
+    .login-row input {
+      flex: 1;
+      min-width: 0;
+      padding: 9px 12px;
+      border: 1.5px solid var(--card-border);
+      border-radius: 8px;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: inherit;
+      font-size: 0.8rem;
+      outline: none;
+    }
+    .login-row input:focus { border-color: var(--accent); }
+    .login-btn { flex: 0 0 auto; width: auto; }
+    .login-error { font-size: 0.7rem; color: var(--error); margin-top: 8px; min-height: 1em; }
+
     .controls {
       display: flex;
       gap: 10px;
@@ -547,6 +573,16 @@
               aria-label="Media URLs"></textarea>
     <p class="hint">Multiple links? Separate with spaces, commas, or newlines.</p>
 
+    <div class="login" id="login" hidden>
+      <p class="login-hint">This server requires an API key.</p>
+      <div class="login-row">
+        <input type="password" id="loginKey" placeholder="API key" autocomplete="current-password"
+               aria-label="API key">
+        <button class="fetch-btn login-btn" id="loginBtn" type="button">Unlock</button>
+      </div>
+      <p class="login-error" id="loginError"></p>
+    </div>
+
     <div class="controls">
       <div class="pill-group" id="formatPills" role="group" aria-label="Export format">
         <button class="pill active" data-format="mp4" type="button">MP4</button>
@@ -580,6 +616,50 @@
 
     function isAudioFormat(format) {
       return AUDIO_FORMATS.has(format);
+    }
+
+    // -- authentication ---------------------------------------------------
+    // When the server requires a key, every API call answers 401 until one is
+    // supplied. The browser cannot send a header on a link click, so the key is
+    // exchanged once for a session cookie via /api/session.
+    let loginShown = false;
+
+    function showLogin(message) {
+      const panel = document.getElementById('login');
+      panel.hidden = false;
+      document.getElementById('loginError').textContent = message || '';
+      loginShown = true;
+      document.getElementById('loginKey').focus();
+    }
+
+    async function submitLogin() {
+      const input = document.getElementById('loginKey');
+      const error = document.getElementById('loginError');
+      error.textContent = '';
+      try {
+        const res = await fetch('/api/session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: input.value }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          error.textContent = data.error || 'Could not sign in';
+          return;
+        }
+        input.value = '';
+        document.getElementById('login').hidden = true;
+        loginShown = false;
+        loadHistory();
+      } catch (err) {
+        error.textContent = err.message;
+      }
+    }
+
+    async function apiFetch(url, options) {
+      const response = await fetch(url, options);
+      if (response.status === 401 && !loginShown) showLogin('Enter the API key to continue');
+      return response;
     }
 
     // -- theme ------------------------------------------------------------
@@ -707,6 +787,11 @@
 
     document.getElementById('goBtn').addEventListener('click', go);
 
+    document.getElementById('loginBtn').addEventListener('click', submitLogin);
+    document.getElementById('loginKey').addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); submitLogin(); }
+    });
+
     document.getElementById('formatPills').addEventListener('click', event => {
       const btn = event.target.closest('.pill');
       if (!btn) return;
@@ -740,7 +825,6 @@
     async function go() {
       const urls = parseUrls(document.getElementById('urls').value);
       if (!urls.length) return;
-
       const myRun = ++runId;
       const btn = document.getElementById('goBtn');
       btn.disabled = true;
@@ -757,7 +841,7 @@
         if (!isPlaylistUrl(urls[i])) continue;
         const playlistUrl = urls[i];
         try {
-          const res = await fetch('/api/playlist', {
+          const res = await apiFetch('/api/playlist', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ url: playlistUrl }),
@@ -797,7 +881,7 @@
           return;
         }
         try {
-          const res = await fetch('/api/info', {
+          const res = await apiFetch('/api/info', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ url: entry.url }),
@@ -1028,7 +1112,7 @@
       };
 
       try {
-        const res = await fetch(endpoint, {
+        const res = await apiFetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
@@ -1060,7 +1144,7 @@
 
       const iv = setInterval(async () => {
         try {
-          const res = await fetch(`/api/status/${c.jobId}`);
+          const res = await apiFetch(`/api/status/${c.jobId}`);
           const data = await res.json();
           if (!res.ok || !data.state) {
             clearInterval(iv);
@@ -1109,7 +1193,7 @@
       const c = cardData[idx];
       if (!c.jobId) return;
       try {
-        await fetch(`/api/jobs/${c.jobId}/cancel`, { method: 'POST' });
+        await apiFetch(`/api/jobs/${c.jobId}/cancel`, { method: 'POST' });
       } catch {
         /* the poller reports the outcome */
       }
@@ -1138,7 +1222,7 @@
     async function loadHistory() {
       const container = document.getElementById('history');
       try {
-        const res = await fetch('/api/history');
+        const res = await apiFetch('/api/history');
         const data = await res.json();
         renderHistory(container, data.jobs || []);
       } catch {

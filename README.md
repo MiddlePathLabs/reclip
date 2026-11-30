@@ -82,6 +82,63 @@ the download directory. Keep it readable only by the account running ReClip
 (`chmod 600`). There is deliberately no upload endpoint — a write API for
 credentials is far more dangerous than copying one file into place.
 
+## Exposing it beyond localhost
+
+By default ReClip binds to `127.0.0.1` and has no authentication, because that is
+the safe default for a personal tool. If you put it on a network, set a key:
+
+```bash
+RECLIP_API_KEY=$(openssl rand -hex 24) RECLIP_HOST=0.0.0.0 ./reclip.sh
+```
+
+- API consumers send `X-API-Key: <key>` (or `Authorization: Bearer <key>`).
+- The browser exchanges the same key once at `POST /api/session`, which sets an
+  `HttpOnly` session cookie. That is what makes `/api/file/<id>` work, because a
+  link click cannot send a header.
+- `/healthz` and `/robots.txt` stay public so a container orchestrator and a
+  crawler can reach them.
+
+With a key configured, ReClip also protects itself against:
+
+- **CSRF** — a mutating `/api/` request whose `Origin`/`Referer` is another site
+  is rejected, so a page you visit cannot POST to your instance.
+- **SSRF** — a URL that resolves to a loopback, private, link-local or otherwise
+  non-global address is refused before yt-dlp sees it, which closes the
+  `http://169.254.169.254/` metadata trick. Set
+  `RECLIP_ALLOW_PRIVATE_HOSTS=1` if you really do download from your LAN.
+- **Rate limiting** — a sliding window per client and method, answering `429`
+  with `Retry-After`.
+- **Resource exhaustion** — bounded download and metadata pools, a batch cap,
+  a request-body cap, and the storage quota below.
+
+## Storage, quotas and retention
+
+ReClip only ever deletes a **completed** download automatically. A job that
+failed, was cancelled, or was interrupted by a restart keeps its partial file,
+because that file is what a resume continues from.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `RECLIP_MAX_STORAGE_BYTES` | unset | Delete the oldest finished media until under this size (`500MB`, `2G`, …) |
+| `RECLIP_RETENTION_HOURS` | unset | Delete finished media older than this |
+| `RECLIP_SWEEP_INTERVAL` | `300` | Seconds between retention passes |
+| `RECLIP_MAX_DOWNLOADS` | `3` | Concurrent downloads |
+| `RECLIP_MAX_PROBES` | `4` | Concurrent metadata fetches |
+
+When media is removed by a quota or TTL the job row stays, so the history still
+shows what was downloaded and marks the file as removed. `GET /api/storage`
+reports what is in use.
+
+## Operations
+
+- `GET /healthz` reports dependency availability, active jobs and storage use;
+  the Docker image declares a `HEALTHCHECK` against it.
+- `SIGTERM`/`SIGINT` stop accepting work, ask running downloads to stop (their
+  children are signalled, partial files are kept) and release the data-directory
+  lock. Gunicorn runs with `--graceful-timeout 20` to allow for this.
+- Images are published to `ghcr.io/<owner>/reclip` on every push to `main` and on
+  `v*` tags.
+
 ## How it works
 
 ```
@@ -105,6 +162,15 @@ templates/index.html  ──►  /api/*  ──►  JobService  ──►  SQLit
 - **Bounded children.** A download is stopped by phase-aware deadlines (prepare, idle,
   processing, hard ceiling) rather than one wall-clock limit, and stopping signals the
   whole process group so ffmpeg dies with yt-dlp.
+- **Bounded work.** Downloads and metadata probes run on fixed-size pools with a
+  bounded backlog, so a burst of requests is refused with `429`/`503` instead of
+  spawning processes without limit.
+
+## Optional extras
+
+Transcription is not part of the app. See
+[contrib/transcribe](contrib/transcribe/README.md) for a standalone script that
+uses yt-dlp's subtitles, or a locally installed speech model.
 
 ## Configuration
 

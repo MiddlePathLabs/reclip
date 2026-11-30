@@ -359,6 +359,14 @@ class JobStore:
 
         return self._write(mutate)
 
+    def expire(self, job_id):
+        """Forget a job's files but keep its row so history still lists it."""
+        return self._write(lambda conn: conn.execute(
+            "UPDATE jobs SET final_relpath=NULL, thumbnail_relpath=NULL, "
+            "size_bytes=NULL, updated_at=? WHERE job_id=? AND state='completed'",
+            (time.time(), job_id),
+        ).rowcount == 1)
+
     # -- recovery ---------------------------------------------------------
     def recover(self):
         """Mark attempts left running by a previous process as interrupted.

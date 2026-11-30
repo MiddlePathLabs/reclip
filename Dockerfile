@@ -35,6 +35,10 @@ ENV PATH=/home/reclip/.local/bin:$PATH
 
 EXPOSE 8899
 
+# Uses the interpreter already in the image rather than adding curl/wget.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD python -c "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8899/healthz', timeout=3).status == 200 else 1)"
+
 ENTRYPOINT ["sh", "/app/docker-entrypoint.sh"]
 # One worker: jobs are driven by threads inside a single process, and the data
 # directory is locked to exactly one process. The timeout must exceed the

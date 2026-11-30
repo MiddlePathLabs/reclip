@@ -19,7 +19,7 @@ from . import ytdlp
 from .config import ConfigError, load_settings
 from .errors import ReclipError
 from .runtime import RuntimeGuard, RuntimeLockError
-from .service import JobService, public_job
+from .service import JobService
 from .store import JobStore
 
 TERMINAL = {"completed", "failed", "cancelled"}

@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 
 from . import plan as plan_module
 from . import progress as progress_module
-from .errors import InvalidRequest, ReclipError, Unavailable
+from .errors import ExtractionFailed, InvalidRequest, ReclipError, Unavailable
 from .process import Deadlines, ProcessCancelled, ProcessStopError, ProcessTimeout, run_streaming
 
 MAX_URL_LENGTH = 2048
@@ -234,15 +234,15 @@ def _run_capture(settings, command, deadline_seconds, *, label):
     try:
         code = run_streaming(command, on_line, deadlines=deadlines, label=label)
     except ProcessTimeout:
-        raise ReclipError(f"{label} timed out", code=f"{label}_timeout") from None
+        raise ExtractionFailed(f"{label} timed out", code=f"{label}_timeout") from None
     except ProcessStopError as exc:
-        raise ReclipError(str(exc), code="process_error") from None
+        raise ExtractionFailed(str(exc), code="process_error") from None
 
     if code != 0:
         message = progress_module.summarize_error(
             errors, fallback=f"{label} failed with exit code {code}"
         )
-        raise ReclipError(message, code=f"{label}_failed")
+        raise ExtractionFailed(message, code=f"{label}_failed")
     return lines
 
 
@@ -250,7 +250,7 @@ def parse_info_objects(settings, url, lines):
     """Turn dumped JSON lines into a :class:`ProbeResult`."""
     objects = _split_objects("\n".join(lines))
     if not objects:
-        raise ReclipError("yt-dlp returned no metadata", code="empty_metadata")
+        raise ExtractionFailed("yt-dlp returned no metadata", code="empty_metadata")
     entries = objects
     info = objects[0]
     return ProbeResult(info=info, entries=entries)
@@ -276,11 +276,11 @@ def fetch_playlist(settings, url):
     lines = _run_capture(settings, command, settings.playlist_timeout, label="playlist")
     objects = _split_objects("\n".join(lines))
     if not objects:
-        raise ReclipError("Playlist returned no entries", code="empty_playlist")
+        raise ExtractionFailed("Playlist returned no entries", code="empty_playlist")
     payload = objects[0]
     raw_entries = payload.get("entries")
     if not isinstance(raw_entries, list):
-        raise ReclipError("URL is not a playlist", code="not_a_playlist")
+        raise ExtractionFailed("URL is not a playlist", code="not_a_playlist")
 
     urls = []
     for entry in raw_entries:
@@ -290,7 +290,7 @@ def fetch_playlist(settings, url):
         if isinstance(candidate, str) and candidate:
             urls.append(candidate)
     if not urls:
-        raise ReclipError("Playlist returned no entries", code="empty_playlist")
+        raise ExtractionFailed("Playlist returned no entries", code="empty_playlist")
     return urls
 
 

@@ -6,9 +6,31 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from reclip import netguard  # noqa: E402
 from reclip.config import load_settings  # noqa: E402
 from reclip.service import JobService  # noqa: E402
 from reclip.store import JobStore  # noqa: E402
+
+_REAL_CHECK_TARGET = netguard.check_target
+
+
+@pytest.fixture(autouse=True)
+def no_dns(monkeypatch):
+    """Keep the suite offline-deterministic.
+
+    The SSRF guard resolves hostnames, which would make every request in the
+    suite depend on DNS. It is stubbed here and tested directly, with literal
+    addresses, in ``test_security.py``.
+    """
+    monkeypatch.setattr(netguard, "check_target", lambda url, **kwargs: url)
+    yield
+
+
+@pytest.fixture
+def real_netguard(monkeypatch):
+    """Re-enable the real SSRF check for one test."""
+    monkeypatch.setattr(netguard, "check_target", _REAL_CHECK_TARGET)
+    return _REAL_CHECK_TARGET
 
 
 @pytest.fixture
@@ -20,6 +42,9 @@ def settings(tmp_path):
         download_dir=tmp_path / "downloads",
         data_dir=tmp_path / "data",
         ytdlp_bin=None,
+        api_key=None,
+        rate_limit=0,
+        allow_private_hosts=True,
     )
 
 
@@ -40,7 +65,7 @@ def service(settings, store):
 def client(settings, store, service):
     from reclip.web import create_app
 
-    app = create_app(settings, service=service, store=store)
+    app = create_app(settings, service=service, store=store, start_sweeper=False)
     app.config.update(TESTING=True)
     with app.test_client() as test_client:
         yield test_client

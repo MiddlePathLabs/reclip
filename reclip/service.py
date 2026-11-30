@@ -13,7 +13,6 @@ what a later resume needs.
 from __future__ import annotations
 
 import logging
-import os
 import shutil
 import threading
 import time
@@ -21,7 +20,8 @@ import uuid
 from pathlib import Path
 
 from . import filenames, plan as plan_module, ytdlp
-from .errors import Conflict, InvalidRequest, NotFound, ReclipError
+from .errors import Conflict, InvalidRequest, NotFound, ReclipError, Unavailable
+from .queues import BoundedExecutor, QueueFull
 from .process import ProcessCancelled
 from .store import DELETABLE_STATES, RESUMABLE_STATES, JobStore
 
@@ -64,15 +64,25 @@ def _stored_file(download_dir, relative):
 
 
 class JobService:
-    """Coordinates the store, the engine and one worker thread per job."""
+    """Coordinates the store, the engine and a bounded pool of workers."""
 
-    def __init__(self, settings, store: JobStore):
+    def __init__(self, settings, store: JobStore, download_pool=None, metadata_pool=None):
         self.settings = settings
         self.store = store
         self._lock = threading.RLock()
-        self._threads: dict[str, threading.Thread] = {}
+        self._active: set[str] = set()
         self._cancel: dict[str, threading.Event] = {}
         self._authors: dict[str, str | None] = {}
+        self._downloads = download_pool or BoundedExecutor(
+            "download",
+            workers=settings.max_downloads,
+            capacity=settings.max_downloads * 8,
+        )
+        self._metadata = metadata_pool or BoundedExecutor(
+            "metadata",
+            workers=settings.max_probes,
+            capacity=settings.max_probes * 8,
+        )
 
     # -- lifecycle --------------------------------------------------------
     def recover(self):
@@ -85,15 +95,30 @@ class JobService:
         """Ask every worker to stop and wait for the children to die."""
         with self._lock:
             events = list(self._cancel.values())
-            threads = list(self._threads.values())
         for event in events:
             event.set()
-        deadline = time.monotonic() + timeout
-        for thread in threads:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            thread.join(timeout=remaining)
+        # stop accepting new work first, then let the running children be killed
+        self._downloads.shutdown(timeout=timeout)
+        self._metadata.shutdown(timeout=min(timeout, 5.0))
+
+    # -- metadata ---------------------------------------------------------
+    def probe(self, url):
+        """Fetch metadata through the bounded pool."""
+        return self._bounded_metadata(lambda: ytdlp.fetch_info(self.settings, url))
+
+    def expand(self, url):
+        """Expand a playlist through the bounded pool."""
+        return self._bounded_metadata(lambda: ytdlp.fetch_playlist(self.settings, url))
+
+    def _bounded_metadata(self, task):
+        try:
+            return self._metadata.run(task, timeout=self.settings.probe_timeout * 2)
+        except QueueFull:
+            raise Unavailable(
+                "The server is busy; try again in a moment", code="busy"
+            ) from None
+        except TimeoutError:
+            raise Unavailable("Timed out waiting for metadata", code="busy") from None
 
     # -- paths ------------------------------------------------------------
     def incoming_dir(self, job_id):
@@ -165,7 +190,7 @@ class JobService:
                 raise InvalidRequest(str(exc)) from None
         playlist_item = _playlist_item(payload)
 
-        info = ytdlp.fetch_info(self.settings, url)
+        info = self.probe(url)
         entry = _select_entry(info, playlist_item)
         try:
             resolved = plan_module.resolve_plan(
@@ -203,7 +228,7 @@ class JobService:
         if not stored:
             raise Conflict("Job has no stored plan; start a new download")
 
-        info = ytdlp.fetch_info(self.settings, job["source_url"])
+        info = self.probe(job["source_url"])
         entry = _select_entry(info, job.get("playlist_index"))
         try:
             current = plan_module.resolve_plan(
@@ -267,20 +292,32 @@ class JobService:
     # -- worker -----------------------------------------------------------
     def _start(self, job_id):
         with self._lock:
-            existing = self._threads.get(job_id)
-            if existing is not None and existing.is_alive():
+            if job_id in self._active:
                 raise Conflict("Job is already running")
             # Move out of the previous terminal state before the worker runs so
             # that callers never observe a stale status after resume/restart.
             self.store.set_state(job_id, "preparing")
             event = threading.Event()
             self._cancel[job_id] = event
-            thread = threading.Thread(
-                target=self._work, args=(job_id, event), name=f"reclip-job-{job_id}",
-                daemon=True,
+            self._active.add(job_id)
+
+        def task():
+            self._work(job_id, event)
+
+        try:
+            self._downloads.submit(task)
+        except QueueFull:
+            with self._lock:
+                self._active.discard(job_id)
+                self._cancel.pop(job_id, None)
+            self.store.finish(
+                job_id, "failed",
+                error_code="queue_full",
+                error_message="Too many downloads in progress; try again shortly",
             )
-            self._threads[job_id] = thread
-        thread.start()
+            raise Unavailable(
+                "Too many downloads in progress; try again shortly", code="busy"
+            ) from None
 
     def _work(self, job_id, cancel_event):
         try:
@@ -297,7 +334,7 @@ class JobService:
                 log.exception("could not record failure for job %s", job_id)
         finally:
             with self._lock:
-                self._threads.pop(job_id, None)
+                self._active.discard(job_id)
                 self._cancel.pop(job_id, None)
 
     def _run(self, job_id, cancel_event):
@@ -578,7 +615,7 @@ def public_job(job):
     }
     for name in PUBLIC_FIELDS:
         item[name] = job.get(name)
-    if state == "completed":
+    if state == "completed" and job.get("final_relpath"):
         item["download_url"] = f"/api/file/{job['job_id']}"
         if job.get("thumbnail_relpath"):
             item["thumbnail_url"] = f"/api/thumb/{job['job_id']}"

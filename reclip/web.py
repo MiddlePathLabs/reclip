@@ -3,24 +3,38 @@
 Routes do three things only: validate the shape of a request, call the service,
 and render the result. Anything that can fail with a user-facing message raises
 :class:`reclip.errors.ReclipError` and is converted in one place.
+
+Cross-cutting checks live in :func:`_register_guards` and run before any route:
+authentication, origin (CSRF) verification and rate limiting.
 """
 
 from __future__ import annotations
 
 import logging
 import math
-from pathlib import Path
 
 from flask import Flask, jsonify, render_template, request, send_file
 
-from . import filenames, plan as plan_module, ytdlp
+from . import netguard, plan as plan_module, ytdlp
 from .errors import InvalidRequest, ReclipError
-from .service import JobService, public_job
+from .retention import RetentionSweeper
+from .security import (
+    SAFE_METHODS,
+    Auth,
+    RateLimiter,
+    Unauthorized,
+    client_ip,
+    same_origin,
+)
+from .service import JobService
 from .store import JobStore
 
 log = logging.getLogger(__name__)
 
 MAX_BATCH_URLS = 50
+# Endpoints that must stay reachable without a key: the login exchange itself
+# and the health probe a container orchestrator calls.
+PUBLIC_PATHS = frozenset({"/api/session", "/healthz", "/robots.txt"})
 
 
 def _payload():
@@ -49,7 +63,8 @@ def _limit(default=50):
     return max(1, min(value, 200))
 
 
-def create_app(settings, service: JobService | None = None, store: JobStore | None = None):
+def create_app(settings, service: JobService | None = None, store: JobStore | None = None,
+               *, start_sweeper=True):
     app = Flask(__name__, template_folder="../templates", static_folder="../static")
     app.config["RECLIP_SETTINGS"] = settings
     app.config["MAX_CONTENT_LENGTH"] = 1 * 1024 * 1024
@@ -61,8 +76,15 @@ def create_app(settings, service: JobService | None = None, store: JobStore | No
         service.recover()
     app.config["RECLIP_SERVICE"] = service
     app.config["RECLIP_STORE"] = store or service.store
+    app.config["RECLIP_AUTH"] = Auth(settings.api_key, max_age=settings.session_max_age)
+    app.config["RECLIP_LIMITER"] = RateLimiter(settings.rate_limit, settings.rate_window)
+    sweeper = RetentionSweeper(settings, app.config["RECLIP_STORE"])
+    app.config["RECLIP_RETENTION"] = sweeper
+    if start_sweeper:
+        sweeper.start()
 
     _register_errors(app)
+    _register_guards(app)
     _register_routes(app)
     return app
 
@@ -71,7 +93,12 @@ def _register_errors(app):
     @app.errorhandler(ReclipError)
     def handle_reclip_error(error):
         log.info("request failed: %s (%s)", error.message, error.code)
-        return jsonify(error.as_dict()), error.status
+        response = jsonify(error.as_dict())
+        response.status_code = error.status
+        retry_after = getattr(error, "retry_after", None)
+        if retry_after:
+            response.headers["Retry-After"] = str(int(retry_after))
+        return response
 
     @app.errorhandler(404)
     def handle_404(_error):
@@ -102,6 +129,7 @@ def _security_headers(response):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
     response.headers.setdefault(
         "Content-Security-Policy",
         "default-src 'self'; img-src 'self' https: data:; "
@@ -111,14 +139,40 @@ def _security_headers(response):
     return response
 
 
-def _register_routes(app):
+def _register_guards(app):
     app.after_request(_security_headers)
 
+    @app.before_request
+    def guard():
+        settings = app.config["RECLIP_SETTINGS"]
+        auth: Auth = app.config["RECLIP_AUTH"]
+        limiter: RateLimiter = app.config["RECLIP_LIMITER"]
+
+        # CSRF: a browser may only mutate this site from its own pages.
+        if request.path.startswith("/api/") and request.method not in SAFE_METHODS:
+            if not same_origin(request):
+                raise InvalidRequest("Cross-site request blocked", code="cross_site")
+
+        if request.path.startswith("/api/") and request.path not in PUBLIC_PATHS:
+            if not auth.is_authenticated(request):
+                raise Unauthorized("Authentication required")
+
+        if request.path.startswith("/api/"):
+            limiter.check((client_ip(request, settings.trust_proxy), request.method))
+        return None
+
+
+def _register_routes(app):
     def svc() -> JobService:
         return app.config["RECLIP_SERVICE"]
 
     def cfg():
         return app.config["RECLIP_SETTINGS"]
+
+    def checked_url(raw):
+        """Validate a target and refuse addresses inside the network."""
+        url = ytdlp.validate_url(raw)
+        return netguard.check_target(url, allow_private=cfg().allow_private_hosts)
 
     @app.get("/")
     def index():
@@ -127,30 +181,60 @@ def _register_routes(app):
     @app.get("/healthz")
     def healthz():
         store = app.config["RECLIP_STORE"]
-        store.count_active()
+        sweeper: RetentionSweeper = app.config["RECLIP_RETENTION"]
+        try:
+            store.count_active()
+            usage = sweeper.storage_usage()
+        except Exception:
+            log.exception("health check failed")
+            return jsonify({"status": "error"}), 503
         return jsonify({
             "status": "ok",
             "ytdlp": bool(ytdlp.executable(cfg())),
             "ffmpeg": ytdlp.ffmpeg_available(),
+            "active_jobs": store.count_active(),
+            "storage": usage,
         })
+
+    @app.get("/robots.txt")
+    def robots():
+        return "User-agent: *\nDisallow: /\n", 200, {"Content-Type": "text/plain"}
+
+    @app.post("/api/session")
+    def create_session():
+        """Exchange the API key for a cookie so browser navigation works."""
+        auth: Auth = app.config["RECLIP_AUTH"]
+        data = _payload()
+        response = jsonify({"authenticated": True, "auth_required": auth.enabled})
+        if not auth.enabled:
+            return response
+        if not auth.issue_cookie(response, data.get("key")):
+            raise Unauthorized("Invalid API key")
+        return response
+
+    @app.delete("/api/session")
+    def delete_session():
+        auth: Auth = app.config["RECLIP_AUTH"]
+        return Auth.clear_cookie(jsonify({"authenticated": False}))
 
     @app.post("/api/info")
     def get_info():
         data = _payload()
-        url = ytdlp.validate_url(data.get("url"))
-        result = ytdlp.fetch_info(cfg(), url)
+        url = checked_url(data.get("url"))
+        result = svc().probe(url)
         return jsonify(_info_payload(result, url))
 
     @app.post("/api/playlist")
     def get_playlist_info():
         data = _payload()
-        url = ytdlp.validate_url(data.get("url"))
-        return jsonify({"urls": ytdlp.fetch_playlist(cfg(), url)})
+        url = checked_url(data.get("url"))
+        return jsonify({"urls": svc().expand(url)})
 
     @app.post("/api/download")
     def start_download():
         data = _payload()
-        job = svc().create(data, author=_author())
+        checked_url(data.get("url"))
+        job = svc().create(data, author=client_ip(request, cfg().trust_proxy))
         return jsonify(job), 202
 
     @app.get("/api/status/<job_id>")
@@ -185,6 +269,11 @@ def _register_routes(app):
         response.headers.setdefault("Content-Security-Policy", "default-src 'none'")
         return response
 
+    @app.get("/api/storage")
+    def storage():
+        sweeper: RetentionSweeper = app.config["RECLIP_RETENTION"]
+        return jsonify(sweeper.storage_usage())
+
     @app.post("/api/jobs/<job_id>/resume")
     def resume_job(job_id):
         return jsonify(svc().resume(_job_id(job_id)))
@@ -216,7 +305,8 @@ def _register_routes(app):
         for raw in urls:
             payload = dict(base, url=raw)
             try:
-                jobs.append({"url": raw, **svc().create(payload, author=_author())})
+                checked_url(raw)
+                jobs.append({"url": raw, **svc().create(payload, author=request.remote_addr)})
             except ReclipError as exc:
                 jobs.append({"url": raw, "error": exc.message, "code": exc.code})
         return jsonify({"jobs": jobs}), 202
@@ -226,10 +316,6 @@ def _job_id(value):
     if not isinstance(value, str) or not value.isalnum() or len(value) != 32:
         raise InvalidRequest("Invalid job id", code="invalid_job_id")
     return value
-
-
-def _author():
-    return request.remote_addr
 
 
 def _info_payload(result, url):
@@ -284,14 +370,3 @@ def _number(value):
     if not math.isfinite(value) or value < 0:
         return None
     return value
-
-
-def serve(settings):
-    """Run the development server (the container uses gunicorn instead)."""
-    logging.basicConfig(
-        level=getattr(logging, settings.log_level, logging.INFO),
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-    )
-    settings.ensure_directories()
-    app = create_app(settings)
-    app.run(host=settings.host, port=settings.port, threaded=True)

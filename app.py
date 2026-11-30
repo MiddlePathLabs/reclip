@@ -35,8 +35,12 @@ def _build():
     service = JobService(settings, store)
     service.recover()
 
+    app = create_app(settings, service=service, store=store)
+    sweeper = app.config["RECLIP_RETENTION"]
+
     def _shutdown(*_args):
-        log.info("shutting down; stopping active downloads")
+        log.info("shutting down: stopping downloads and the sweeper")
+        sweeper.stop()
         service.shutdown()
         guard.close()
 
@@ -45,7 +49,7 @@ def _build():
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), lambda *_: _shutdown())
 
-    return settings, create_app(settings, service=service, store=store)
+    return settings, app
 
 
 try:
