@@ -46,13 +46,18 @@ def test_unknown_codec_counts_as_compatible():
     assert plan.plays_everywhere({"vcodec": "av01.0.08M"}) is False
 
 
-def test_quality_options_are_one_chip_per_height(sample_info):
+def test_quality_options_offer_each_codec_at_a_height(sample_info):
     options = plan.quality_options(sample_info)
+    # 1080p is offered twice (H.264 and VP9) so a codec can be chosen
+    # explicitly, but H.264 comes first because it plays everywhere.
     heights = [item["height"] for item in options]
-    assert heights == [1080, 360]
+    assert heights == [1080, 1080, 360]
     assert options[0]["id"] == "137"
     assert options[0]["compatible"] is True
     assert options[0]["label"] == "1080p"
+    assert options[1]["id"] == "248"
+    assert options[1]["compatible"] is False
+    assert options[1]["label"] == "1080p vp9"
 
 
 def test_quality_options_flag_incompatible_codecs():
@@ -63,7 +68,7 @@ def test_quality_options_flag_incompatible_codecs():
     }
     options = plan.quality_options(info)
     assert options[0]["compatible"] is False
-    assert "av01" in options[0]["label"]
+    assert options[0]["label"] == "1080p av1"
 
 
 def test_quality_options_ignore_audio_and_storyboards(sample_info):

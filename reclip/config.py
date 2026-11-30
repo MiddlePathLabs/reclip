@@ -129,12 +129,17 @@ class Settings:
     socket_timeout: float
     extractor_retries: int
     fragment_retries: int
+    concurrent_fragments: int
     http_retries: int
     progress_interval: float
 
-    # Media naming.
+    # Media naming and presentation.
     filename_max_chars: int
     filename_max_bytes: int
+    write_thumbnails: bool
+
+    # History and retention.
+    history_limit: int
 
     # Deployment-level yt-dlp options; never client supplied.
     cookies_file: Path | None
@@ -191,6 +196,24 @@ def load_settings() -> Settings:
         if not cookies_file.is_absolute():
             cookies_file = (base / cookies_file).resolve()
 
+    # A cookies file holds live session credentials. Refuse to start with a
+    # path that does not exist (silent no-auth downloads are worse than a clear
+    # error) and with one inside the media directory, where it could be served
+    # back or swept.
+    if cookies_file is not None:
+        if not cookies_file.is_file():
+            raise ConfigError(
+                f"RECLIP_COOKIES_FILE points at {cookies_file}, which is not a file"
+            )
+        try:
+            cookies_file.resolve().relative_to(download_dir)
+        except ValueError:
+            pass
+        else:
+            raise ConfigError(
+                "RECLIP_COOKIES_FILE must not live inside the download directory"
+            )
+
     settings = Settings(
         download_dir=download_dir,
         data_dir=data_dir,
@@ -206,10 +229,13 @@ def load_settings() -> Settings:
         socket_timeout=_float("SOCKET_TIMEOUT", 30.0, minimum=1.0),
         extractor_retries=_int("EXTRACTOR_RETRIES", 3, maximum=50),
         fragment_retries=_int("FRAGMENT_RETRIES", 10, maximum=100),
+        concurrent_fragments=_int("CONCURRENT_FRAGMENTS", 4, minimum=1, maximum=32),
         http_retries=_int("HTTP_RETRIES", 5, maximum=50),
         progress_interval=_float("PROGRESS_INTERVAL", 0.5, minimum=0.1, maximum=10.0),
         filename_max_chars=_int("FILENAME_MAX_CHARS", 100, minimum=16, maximum=200),
         filename_max_bytes=_int("FILENAME_MAX_BYTES", 180, minimum=32, maximum=255),
+        write_thumbnails=_flag("WRITE_THUMBNAILS", True),
+        history_limit=_int("HISTORY_LIMIT", 100, minimum=1, maximum=1000),
         cookies_file=cookies_file,
         proxy=_env("proxy"),
         user_agent=_env("user_agent"),

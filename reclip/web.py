@@ -174,6 +174,17 @@ def _register_routes(app):
         jobs, cursor = svc().list(limit=_limit(), cursor=request.args.get("cursor"))
         return jsonify({"jobs": jobs, "next_cursor": cursor})
 
+    @app.get("/api/history")
+    def history():
+        return jsonify({"jobs": svc().history()})
+
+    @app.get("/api/thumb/<job_id>")
+    def thumbnail(job_id):
+        path = svc().thumbnail_path(_job_id(job_id))
+        response = send_file(path, conditional=True, max_age=86400)
+        response.headers.setdefault("Content-Security-Policy", "default-src 'none'")
+        return response
+
     @app.post("/api/jobs/<job_id>/resume")
     def resume_job(job_id):
         return jsonify(svc().resume(_job_id(job_id)))
@@ -231,8 +242,12 @@ def _info_payload(result, url):
         "duration": _number(entry.get("duration")),
         "uploader": entry.get("uploader") or "",
         "formats": plan_module.quality_options(entry),
+        "audio_formats": plan_module.audio_options(entry),
+        "export_formats": sorted(plan_module.EXPORT_FORMATS),
     }
     if result.is_multi:
+        # Multi-video posts (X, Reddit galleries) return one entry per video;
+        # offer each of them rather than silently keeping the first.
         payload["multiple"] = True
         payload["videos"] = [
             {
@@ -242,6 +257,7 @@ def _info_payload(result, url):
                 "duration": _number(item.get("duration")),
                 "uploader": item.get("uploader") or "",
                 "formats": plan_module.quality_options(item),
+                "audio_formats": plan_module.audio_options(item),
             }
             for index, item in enumerate(result.entries, start=1)
         ]

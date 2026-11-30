@@ -10,11 +10,13 @@ A self-hosted, open-source video and audio downloader with a clean web UI. Paste
 ## Features
 
 - Download videos from 1000+ supported sites (via [yt-dlp](https://github.com/yt-dlp/yt-dlp))
-- MP4 video or MP3 audio extraction
-- Quality/resolution picker that prefers H.264/AAC so files play everywhere
+- Export as MP4, MKV, MOV, MP3, M4A — quality/codec chips, with H.264/AAC preferred so files play everywhere
 - Bulk downloads — paste multiple URLs at once, automatic URL deduplication
+- Multi-video posts (X/Twitter, Reddit galleries) expand into one card per video
 - Live progress with speed, cancellation, and **resumable** downloads
 - Jobs survive a restart: finished downloads stay available, interrupted ones can be resumed
+- Download history with cached thumbnails, plus a light/dark theme
+- Command-line interface for scripting and agents
 - Clean, responsive UI — no frameworks, no build step
 
 ## Quick Start
@@ -37,14 +39,48 @@ docker compose up -d
 ## Usage
 
 1. Paste one or more video URLs into the input box
-2. Choose **MP4** (video) or **MP3** (audio)
+2. Choose an export format (MP4, MKV, MOV, MP3, M4A)
 3. Click **Fetch** to load video info and thumbnails
-4. Select quality/resolution if available
+4. Select quality/codec if available
 5. Click **Download** on individual videos, or **Download All**
 
 Downloads run in the background. The card shows live progress and a **Cancel**
 button; a cancelled or interrupted download can be **Resumed** and picks up from
 the bytes already on disk.
+
+## Command line
+
+The CLI drives the same engine as the web UI, so anything it downloads shows up
+in the history and can be resumed from either place. Every command accepts
+`--json` for scripting and agents.
+
+```bash
+python -m reclip info "https://example.com/video"        # metadata + quality options
+python -m reclip playlist "https://example.com/list"     # expand a playlist
+python -m reclip download URL [URL...] --format mkv --quality 1080 --name "My clip"
+python -m reclip jobs                                    # recent jobs
+python -m reclip history                                 # finished downloads
+python -m reclip status <job_id>
+```
+
+`download` takes the runtime lock, so it refuses to run while a server is using
+the same data directory — stop the server first, or point `RECLIP_DATA_DIR`
+somewhere else.
+
+## Authenticated sites (cookies)
+
+Some sites (private videos, age-gated posts, Bilibili) need a session. Export a
+Netscape-format `cookies.txt` from your browser and point ReClip at it:
+
+```bash
+RECLIP_COOKIES_FILE=/etc/reclip/cookies.txt ./reclip.sh
+```
+
+The file is only ever read by yt-dlp: it is never sent to the browser, never
+served by the API, and ReClip refuses to start if the path is missing or inside
+the download directory. Keep it readable only by the account running ReClip
+(`chmod 600`). There is deliberately no upload endpoint — a write API for
+credentials is far more dangerous than copying one file into place.
 
 ## How it works
 
@@ -86,7 +122,12 @@ All settings are environment variables.
 | `RECLIP_SOCKET_TIMEOUT` | `30` | yt-dlp network socket timeout |
 | `RECLIP_HTTP_RETRIES` | `5` | yt-dlp per-request retries |
 | `RECLIP_FRAGMENT_RETRIES` | `10` | yt-dlp fragment retries |
+| `RECLIP_CONCURRENT_FRAGMENTS` | `4` | Fragments downloaded in parallel |
 | `RECLIP_EXTRACTOR_RETRIES` | `3` | yt-dlp extractor retries |
+| `RECLIP_COOKIES_FILE` | unset | Netscape `cookies.txt` for authenticated sites |
+| `RECLIP_PROXY` | unset | Proxy passed to yt-dlp |
+| `RECLIP_WRITE_THUMBNAILS` | `true` | Cache thumbnails for the history list |
+| `RECLIP_HISTORY_LIMIT` | `100` | Entries returned by the history endpoint |
 | `RECLIP_YTDLP_BIN` | unset | Use a specific yt-dlp executable |
 | `RECLIP_NO_UPDATE` | unset | Skip the yt-dlp upgrade in the launcher/container |
 | `RECLIP_LOG_LEVEL` | `INFO` | Log verbosity |

@@ -286,16 +286,23 @@ class JobStore:
         return [dict(row) for row in rows]
 
     # -- queries ----------------------------------------------------------
-    def list(self, limit=50, cursor=None):
+    def list(self, limit=50, cursor=None, states=None):
         bounded = max(1, min(int(limit), 200))
+        clauses = []
         params = []
-        clause = ""
+        if states:
+            unknown = set(states) - STATES
+            if unknown:
+                raise JobStoreError(f"Unknown job states {sorted(unknown)}")
+            clauses.append(f"state IN ({','.join('?' * len(states))})")
+            params.extend(states)
         if cursor:
             created_at, job_id = decode_cursor(cursor)
-            clause = "WHERE (created_at < ? OR (created_at = ? AND job_id < ?))"
-            params = [created_at, created_at, job_id]
+            clauses.append("(created_at < ? OR (created_at = ? AND job_id < ?))")
+            params.extend([created_at, created_at, job_id])
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = self._read(
-            f"SELECT * FROM jobs {clause} ORDER BY created_at DESC, job_id DESC LIMIT ?",
+            f"SELECT * FROM jobs {where} ORDER BY created_at DESC, job_id DESC LIMIT ?",
             (*params, bounded + 1),
         )
         items = [_from_row(row) for row in rows[:bounded]]

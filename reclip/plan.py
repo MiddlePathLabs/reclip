@@ -4,6 +4,10 @@ Resolution happens once, against the metadata the user was shown, and the
 resulting plan is stored with the job. A retry therefore re-downloads the same
 streams instead of silently following whatever "best" means today, which is
 what makes a resumed download trustworthy.
+
+The export format decides both the container and whether audio is extracted;
+the plan records the expected file extension so the finished file can be
+identified without guessing.
 """
 
 from __future__ import annotations
@@ -14,10 +18,12 @@ from typing import Any, Callable
 FORMAT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 MAX_FORMAT_ID_LENGTH = 64
 
-# Containers we can merge into without re-encoding, and the audio containers
-# each one accepts.
-VIDEO_CONTAINERS = ("mp4", "mkv", "mov")
-AUDIO_CODECS = ("mp3", "m4a", "opus", "flac", "wav", "aac")
+# Containers we can produce without re-encoding the video stream.
+VIDEO_FORMATS = ("mp4", "mkv", "mov")
+AUDIO_FORMATS = ("mp3", "m4a", "opus", "flac", "wav")
+EXPORT_FORMATS = frozenset(VIDEO_FORMATS + AUDIO_FORMATS)
+# The original two-value contract, still accepted from older clients.
+LEGACY_FORMATS = {"video": "mp4", "audio": "mp3"}
 
 # Prefer streams that play everywhere: H.264 video, AAC audio. The trailing
 # alternatives keep sites that only offer one progressive file working.
@@ -27,9 +33,38 @@ H264_VIDEO_SELECTOR = (
 )
 AAC_AUDIO_SELECTOR = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio"
 
+_CODEC_FAMILIES = (
+    ("h264", ("avc1", "avc3", "h264")),
+    ("vp9", ("vp9", "vp09")),
+    ("av1", ("av01", "av1")),
+    ("h265", ("hev1", "hvc1", "h265")),
+)
+
 
 class PlanError(ValueError):
     """The requested media choice cannot be satisfied."""
+
+
+def normalize_format(value: Any) -> str:
+    """Map a requested export format (or legacy alias) onto a supported one."""
+    if value is None or value == "":
+        return "mp4"
+    if not isinstance(value, str):
+        raise PlanError("Invalid format")
+    text = value.strip().lower()
+    text = LEGACY_FORMATS.get(text, text)
+    if text not in EXPORT_FORMATS:
+        supported = ", ".join(sorted(EXPORT_FORMATS))
+        raise PlanError(f"Unsupported format; choose one of {supported}")
+    return text
+
+
+def is_audio_format(export_format: str) -> bool:
+    return export_format in AUDIO_FORMATS
+
+
+def extension_for(export_format: str) -> str:
+    return f".{export_format}"
 
 
 def validate_format_id(value: Any) -> str:
@@ -65,6 +100,17 @@ def plays_everywhere(media_format: dict) -> bool:
     """True for H.264, or when the codec is unknown (plain MP4 links)."""
     vcodec = (media_format.get("vcodec") or "").lower()
     return not vcodec or vcodec.startswith(("avc1", "avc3", "h264"))
+
+
+def codec_family(vcodec: Any) -> str:
+    """Reduce a codec string such as ``avc1.640028`` to a chip-sized label."""
+    text = (vcodec or "").lower() if isinstance(vcodec, str) else ""
+    if not text or text == "none":
+        return ""
+    for name, prefixes in _CODEC_FAMILIES:
+        if text.startswith(prefixes):
+            return name
+    return text.split(".")[0]
 
 
 def _pick(
@@ -103,45 +149,78 @@ def _snapshot(media_format: dict) -> dict:
 
 
 def quality_options(info: dict) -> list[dict]:
-    """One chip per height, flagged when the stream may not play everywhere."""
+    """One option per (height, codec), H.264 first at each height.
+
+    Offering each codec separately lets a user deliberately pick VP9/AV1 at a
+    given height while the first chip at every height is the one that plays
+    everywhere.
+    """
     formats = [item for item in (info.get("formats") or []) if isinstance(item, dict)]
-    best_by_height: dict[int, dict] = {}
+    best: dict[tuple[int, str], dict] = {}
     for media_format in formats:
         height = media_format.get("height")
         if not height or is_audio_only(media_format):
             continue
-        current = best_by_height.get(height)
-        if current is None or _compatible_rank(media_format) > _compatible_rank(current):
-            best_by_height[height] = media_format
+        family = codec_family(media_format.get("vcodec"))
+        key = (height, family)
+        current = best.get(key)
+        if current is None or _score(media_format) > _score(current):
+            best[key] = media_format
 
     options = []
-    for height in sorted(best_by_height, reverse=True):
-        media_format = best_by_height[height]
+    for (height, family) in sorted(
+        best, key=lambda key: (-key[0], not plays_everywhere(best[key]), key[1])
+    ):
+        media_format = best[(height, family)]
         compatible = plays_everywhere(media_format)
         label = f"{height}p"
-        if not compatible:
-            label = f"{height}p {(media_format.get('vcodec') or '').split('.')[0]}"
+        if not compatible and family:
+            label = f"{height}p {family}"
         options.append({
             "id": str(media_format.get("format_id")),
             "label": label,
             "height": height,
             "codec": media_format.get("vcodec") or "",
+            "codec_family": family,
             "compatible": compatible,
         })
     return options
 
 
+def audio_options(info: dict) -> list[dict]:
+    """Bitrates available for an audio-only download, best first."""
+    formats = [item for item in (info.get("formats") or []) if isinstance(item, dict)]
+    seen: dict[int, dict] = {}
+    for media_format in sorted(formats, key=_score, reverse=True):
+        if not is_audio_only(media_format):
+            continue
+        bitrate = media_format.get("abr") or media_format.get("tbr")
+        if not isinstance(bitrate, (int, float)) or bitrate <= 0:
+            continue
+        rounded = int(round(bitrate))
+        if rounded in seen:
+            continue
+        try:
+            format_id = validate_format_id(media_format.get("format_id"))
+        except PlanError:
+            continue
+        seen[rounded] = {"id": format_id, "abr": rounded, "label": f"{rounded} kbps"}
+    return list(seen.values())
+
+
 def resolve_plan(
     source_url: str,
-    format_choice: str,
+    export_format: str,
     requested_format_id: str | None,
     *,
     info: dict,
     playlist_index: int | None = None,
 ) -> dict:
     """Resolve metadata into a plan whose selectors will not change on retry."""
-    if format_choice not in {"audio", "video"}:
-        raise PlanError("Invalid format choice")
+    try:
+        export = normalize_format(export_format)
+    except PlanError:
+        raise
     if not isinstance(source_url, str) or not source_url:
         raise PlanError("Invalid source URL")
 
@@ -157,14 +236,14 @@ def resolve_plan(
         raise PlanError("Incomplete resource identity")
 
     requested = validate_format_id(requested_format_id) if requested_format_id else None
+    audio_export = is_audio_format(export)
 
-    if format_choice == "audio":
+    if audio_export:
         # Many extractors (including the generic one used for direct media
         # links) omit codec fields entirely, so an absent codec means "unknown",
         # not "absent": only an explicit ``none`` rules a stream out.
         audio_only = [item for item in formats if is_audio_only(item)]
-        candidates = audio_only or formats
-        selected = _pick(candidates, lambda item: True, requested_id=requested)
+        selected = _pick(audio_only or formats, lambda item: True, requested_id=requested)
         streams = [_snapshot(selected)]
         selector = streams[0]["id"]
     else:
@@ -192,7 +271,9 @@ def resolve_plan(
         "source_url": source_url,
         "extractor": extractor,
         "video_id": str(video_id),
-        "format_choice": format_choice,
+        "export_format": export,
+        "kind": "audio" if audio_export else "video",
+        "extension": extension_for(export),
         "requested_format_id": requested,
         "playlist_index": playlist_index,
         "streams": streams,
@@ -200,7 +281,9 @@ def resolve_plan(
     }
 
 
-_IDENTITY_FIELDS = ("extractor", "video_id", "format_choice", "format_selector")
+_IDENTITY_FIELDS = (
+    "extractor", "video_id", "export_format", "kind", "format_selector",
+)
 _STREAM_FIELDS = ("id", "ext", "protocol", "vcodec", "acodec")
 
 

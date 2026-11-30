@@ -70,8 +70,16 @@ def main():
         sys.stdout.write("ERROR: no output template\n")
         return 1
 
-    extension = "mp3" if "-x" in args else "mp4"
+    extension = "mp4"
+    if "-x" in args:
+        extension = _arg_value(args, "--audio-format") or "mp3"
+    elif _arg_value(args, "--merge-output-format"):
+        extension = _arg_value(args, "--merge-output-format")
     path = template.replace("%(ext)s", extension)
+
+    if "--write-thumbnail" in args:
+        with open(path.rsplit(".", 1)[0] + ".jpg", "wb") as handle:
+            handle.write(b"\xff\xd8thumbnail\xff\xd9")
 
     if mode == "fail":
         _emit(PROGRESS, {"status": "downloading", "downloaded_bytes": 10, "total_bytes": size})

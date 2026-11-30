@@ -45,6 +45,24 @@ def task_dirname(job_id):
     return f"{INCOMING_DIRNAME}/{job_id}"
 
 
+def _stored_file(download_dir, relative):
+    """Resolve a stored relative path, or ``None`` when it escapes or is gone.
+
+    Every file a job reports is re-derived from the download directory here, so
+    a database row can never be used to read a path outside it.
+    """
+    if not isinstance(relative, str) or not relative:
+        return None
+    root = Path(download_dir).resolve()
+    try:
+        candidate = (root / relative).resolve()
+    except OSError:
+        return None
+    if candidate == root or root not in candidate.parents:
+        return None
+    return candidate if candidate.is_file() else None
+
+
 class JobService:
     """Coordinates the store, the engine and one worker thread per job."""
 
@@ -89,14 +107,12 @@ class JobService:
         job = self.store.get(job_id)
         if job is None:
             raise NotFound("Job not found")
-        relative = job.get("final_relpath")
-        if job.get("state") != "completed" or not relative:
+        if job.get("state") != "completed":
             raise NotFound("File not ready")
-        root = self.settings.download_dir.resolve()
-        candidate = (root / relative).resolve()
-        if candidate != root and root in candidate.parents and candidate.is_file():
-            return candidate
-        raise NotFound("File is no longer available")
+        path = _stored_file(self.settings.download_dir, job.get("final_relpath"))
+        if path is None:
+            raise NotFound("File is no longer available")
+        return path
 
     # -- queries ----------------------------------------------------------
     def status(self, job_id):
@@ -109,11 +125,38 @@ class JobService:
         jobs, next_cursor = self.store.list(limit=limit, cursor=cursor)
         return [public_job(job) for job in jobs], next_cursor
 
+    def history(self, limit=None):
+        """Finished downloads, newest first — read from the job database.
+
+        There is no separate history file: a completed job row already carries
+        everything the list needs, and ``available`` is computed from disk at
+        read time so a removed file is reported honestly.
+        """
+        bounded = limit or self.settings.history_limit
+        jobs, _cursor = self.store.list(limit=bounded, states=("completed",))
+        items = []
+        for job in jobs:
+            entry = public_job(job)
+            entry["available"] = _stored_file(self.settings.download_dir,
+                                              job.get("final_relpath")) is not None
+            items.append(entry)
+        return items
+
+    def thumbnail_path(self, job_id):
+        job = self.store.get(job_id)
+        if job is None:
+            raise NotFound("Job not found")
+        relative = job.get("thumbnail_relpath")
+        path = _stored_file(self.settings.download_dir, relative)
+        if path is None:
+            raise NotFound("No thumbnail for this job")
+        return path
+
     # -- creation ---------------------------------------------------------
-    def create(self, payload, *, author=None):
+    def create(self, payload, *, author=None, title_override=None):
         """Validate a request, pin its plan and start the download."""
         url = ytdlp.validate_url(payload.get("url"))
-        format_choice = _format_choice(payload)
+        export_format = _export_format(payload)
         requested = payload.get("format_id") or None
         if requested is not None:
             try:
@@ -126,19 +169,20 @@ class JobService:
         entry = _select_entry(info, playlist_item)
         try:
             resolved = plan_module.resolve_plan(
-                url, format_choice, requested, info=entry, playlist_index=playlist_item
+                url, export_format, requested, info=entry, playlist_index=playlist_item
             )
         except plan_module.PlanError as exc:
             raise InvalidRequest(str(exc)) from None
 
+        title = _text(title_override) or _text(entry.get("title"))
         job_id = new_job_id()
         job = self.store.create(
             job_id,
             source_url=url,
-            title=_text(entry.get("title"))[:500],
+            title=title[:500],
             uploader=_text(entry.get("uploader"))[:200],
             duration=_duration(entry.get("duration")),
-            format_choice=format_choice,
+            format_choice=resolved["export_format"],
             requested_format_id=requested,
             playlist_index=playlist_item,
             plan=resolved,
@@ -313,8 +357,7 @@ class JobService:
 
         self.store.set_state(job_id, "processing")
         try:
-            final = self._finalize(job_id, task_dir, outcome.reported_path,
-                                   resolved["format_choice"])
+            final = self._finalize(job_id, task_dir, outcome.reported_path, resolved)
         except ReclipError as exc:
             self.store.finish_attempt(job_id, attempt_no, "failed", outcome.exit_code)
             self.store.finish(job_id, "failed", error_code=exc.code,
@@ -327,18 +370,19 @@ class JobService:
             final_relpath=final["relative_path"],
             filename=final["filename"],
             size_bytes=final["size_bytes"],
+            thumbnail_relpath=final.get("thumbnail_relpath"),
             error_code=None,
             error_message=None,
         )
 
     # -- finalising -------------------------------------------------------
-    def _finalize(self, job_id, task_dir, reported_path, format_choice):
+    def _finalize(self, job_id, task_dir, reported_path, resolved):
         """Move the produced media into place and describe it."""
         job = self.store.get(job_id)
-        source = _resolve_output(task_dir, reported_path, format_choice)
-        extension = source.suffix.lower()
-        target_name = f"{job_id}{extension}"
+        expected = resolved.get("extension") or ".mp4"
+        source = _resolve_output(task_dir, reported_path, expected)
         root = self.settings.download_dir.resolve()
+        target_name = f"{job_id}{source.suffix.lower()}"
         target = root / target_name
 
         try:
@@ -347,7 +391,9 @@ class JobService:
             raise ReclipError(f"Could not store the download: {exc.strerror}",
                               code="storage_error") from None
 
+        thumbnail_relpath = _store_thumbnail(task_dir, root, job_id)
         shutil.rmtree(task_dir, ignore_errors=True)
+
         size = target.stat().st_size
         if size <= 0:
             target.unlink(missing_ok=True)
@@ -355,17 +401,18 @@ class JobService:
 
         try:
             filename = filenames.build_filename(
-                job.get("title"), job_id, extension,
+                job.get("title"), job_id, source.suffix.lower(),
                 max_chars=self.settings.filename_max_chars,
                 max_bytes=self.settings.filename_max_bytes,
             )
         except filenames.InvalidFilename:
-            filename = f"{job_id}{extension}"
+            filename = f"{job_id}{source.suffix.lower()}"
 
         return {
             "relative_path": target_name,
             "filename": filename,
             "size_bytes": size,
+            "thumbnail_relpath": thumbnail_relpath,
         }
 
     # -- cleanup ----------------------------------------------------------
@@ -374,12 +421,13 @@ class JobService:
 
     def _remove_job_files(self, job):
         self._clear_incoming(job["job_id"])
-        relative = job.get("final_relpath")
-        if relative:
-            root = self.settings.download_dir.resolve()
-            candidate = (root / relative).resolve()
-            if candidate != root and root in candidate.parents:
-                candidate.unlink(missing_ok=True)
+        for field in ("final_relpath", "thumbnail_relpath"):
+            path = _stored_file(self.settings.download_dir, job.get(field))
+            if path is not None:
+                try:
+                    path.unlink()
+                except OSError:
+                    log.warning("could not remove %s for job %s", path, job["job_id"])
 
 
 class _ProgressWriter:
@@ -417,9 +465,10 @@ class _ProgressWriter:
             log.debug("could not persist progress for %s", self.job_id)
 
 
-def _resolve_output(task_dir, reported_path, format_choice):
+def _resolve_output(task_dir, reported_path, expected_extension):
     """Find the media file a download produced, inside the task directory."""
     root = Path(task_dir).resolve()
+    temporary = {".part", ".ytdl", ".tmp", ".temp"}
 
     if reported_path:
         candidate = Path(reported_path)
@@ -432,17 +481,36 @@ def _resolve_output(task_dir, reported_path, format_choice):
         if candidate.is_file() and candidate.stat().st_size > 0:
             return candidate
 
-    expected = ".mp3" if format_choice == "audio" else ".mp4"
     candidates = [
         path for path in root.rglob("*")
         if path.is_file()
-        and path.suffix.lower() == expected
-        and path.suffix.lower() not in {".part", ".ytdl", ".tmp"}
+        and path.suffix.lower() == expected_extension
+        and path.suffix.lower() not in temporary
     ]
     if not candidates:
         raise ReclipError("Download finished but no media file was produced",
                           code="missing_output")
     return max(candidates, key=lambda path: path.stat().st_size)
+
+
+def _store_thumbnail(task_dir, root, job_id):
+    """Move a downloaded thumbnail alongside the media, if there is one."""
+    try:
+        candidates = [
+            path for path in Path(task_dir).rglob("*")
+            if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
+        ]
+    except OSError:
+        return None
+    if not candidates:
+        return None
+    source = max(candidates, key=lambda path: path.stat().st_size)
+    name = f"{job_id}-thumb{source.suffix.lower()}"
+    try:
+        shutil.move(str(source), str(root / name))
+    except OSError:
+        return None
+    return name
 
 
 def _select_entry(info, playlist_item):
@@ -472,15 +540,11 @@ def _clip(message, limit=500):
 MAX_PLAYLIST_ITEM = 1000
 
 
-def _format_choice(payload):
-    choice = payload.get("format", "video")
-    if not isinstance(choice, str):
-        raise InvalidRequest("Invalid format")
-    choice = choice.strip().lower()
-    aliases = {"video": "video", "audio": "audio", "mp4": "video", "mp3": "audio"}
-    if choice not in aliases:
-        raise InvalidRequest("Unsupported format; use video or audio")
-    return aliases[choice]
+def _export_format(payload):
+    try:
+        return plan_module.normalize_format(payload.get("format"))
+    except plan_module.PlanError as exc:
+        raise InvalidRequest(str(exc)) from None
 
 
 def _playlist_item(payload):
@@ -516,6 +580,8 @@ def public_job(job):
         item[name] = job.get(name)
     if state == "completed":
         item["download_url"] = f"/api/file/{job['job_id']}"
+        if job.get("thumbnail_relpath"):
+            item["thumbnail_url"] = f"/api/thumb/{job['job_id']}"
     return item
 
 

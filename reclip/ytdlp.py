@@ -103,7 +103,7 @@ def base_args(settings):
         "--extractor-retries", str(settings.extractor_retries),
         "--retries", str(settings.http_retries),
         "--fragment-retries", str(settings.fragment_retries),
-        "--no-progress",
+        "--concurrent-fragments", str(settings.concurrent_fragments),
     ])
     args.extend(settings.extra_ytdlp_args)
     return args
@@ -124,6 +124,7 @@ def probe_command(settings, url):
         *executable(settings),
         *base_args(settings),
         "--no-playlist",
+        "--no-progress",
         "--dump-single-json",
         "--",
         validate_url(url),
@@ -136,6 +137,7 @@ def playlist_command(settings, url):
         *executable(settings),
         *base_args(settings),
         "--flat-playlist",
+        "--no-progress",
         "--dump-single-json",
         "--",
         validate_url(url),
@@ -172,13 +174,22 @@ def download_command(settings, resolved_plan, task_dir, *, playlist_item=None):
         "-o", str(task_dir / "media.%(ext)s"),
     ]
 
-    choice = resolved_plan.get("format_choice")
+    choice = resolved_plan.get("kind")
+    export = resolved_plan.get("export_format")
     if choice == "audio":
-        command.extend(["-x", "--audio-format", "mp3"])
+        command.extend(["-x", "--audio-format", export])
     elif choice == "video":
-        command.extend(["--merge-output-format", "mp4"])
+        # Merge straight into the requested container and remux single-stream
+        # sources, which changes the container only — no generational loss.
+        command.extend(["--merge-output-format", export, "--remux-video", export])
     else:
         raise ReclipError("Invalid format choice", code="invalid_format")
+
+    if settings.write_thumbnails:
+        # Saving the thumbnail next to the media is what lets history previews
+        # survive after the site's CDN URL expires, without ReClip fetching any
+        # user-supplied URL itself.
+        command.extend(["--write-thumbnail", "--convert-thumbnails", "jpg"])
 
     command.extend(_tail(settings, source_url, playlist_item=playlist_item))
     return command

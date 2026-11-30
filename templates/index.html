@@ -5,8 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ReClip — Free Media Downloader</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
   <style>
     :root {
       --bg: #f4f1eb;
@@ -20,23 +18,57 @@
       --error: #c43d3d;
       --radius: 14px;
       --shimmer: linear-gradient(90deg, #ebe8e2 25%, #f0ede7 50%, #ebe8e2 75%);
+      --noise-opacity: 0.03;
+    }
+
+    /* Dark theme: same tokens, darker values. Applied by the toggle or by the
+       operating system preference when the user has not chosen explicitly. */
+    [data-theme="dark"] {
+      --bg: #1c1b19;
+      --fg: #e8e4dc;
+      --accent: #ff7a45;
+      --accent-hover: #ff9260;
+      --muted: #8b8579;
+      --card: #26251f;
+      --card-border: #3a3831;
+      --success: #5fbf7f;
+      --error: #f07a7a;
+      --shimmer: linear-gradient(90deg, #2b2a24 25%, #33322b 50%, #2b2a24 75%);
+      --noise-opacity: 0.05;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --bg: #1c1b19;
+        --fg: #e8e4dc;
+        --accent: #ff7a45;
+        --accent-hover: #ff9260;
+        --muted: #8b8579;
+        --card: #26251f;
+        --card-border: #3a3831;
+        --success: #5fbf7f;
+        --error: #f07a7a;
+        --shimmer: linear-gradient(90deg, #2b2a24 25%, #33322b 50%, #2b2a24 75%);
+        --noise-opacity: 0.05;
+      }
     }
 
     * { margin: 0; padding: 0; box-sizing: border-box; }
 
     body {
-      font-family: 'DM Mono', monospace;
+      font-family: ui-monospace, 'SFMono-Regular', 'Menlo', 'Consolas', monospace;
       background: var(--bg);
       color: var(--fg);
       min-height: 100vh;
       overflow-x: hidden;
+      transition: background 200ms ease, color 200ms ease;
     }
 
     body::after {
       content: '';
       position: fixed;
       inset: 0;
-      opacity: 0.03;
+      opacity: var(--noise-opacity);
       pointer-events: none;
       background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noise'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noise)'/%3E%3C/svg%3E");
       background-size: 128px;
@@ -46,11 +78,19 @@
       max-width: 620px;
       margin: 0 auto;
       padding: 60px 24px 80px;
+      position: relative;
+      z-index: 1;
     }
 
-    .brand { margin-bottom: 48px; }
+    .brand {
+      margin-bottom: 48px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+    }
     .brand h1 {
-      font-family: 'Instrument Serif', serif;
+      font-family: Georgia, 'Times New Roman', serif;
       font-size: 4.2rem;
       font-weight: 400;
       letter-spacing: -0.03em;
@@ -66,6 +106,20 @@
       text-transform: uppercase;
     }
 
+    .theme-btn {
+      background: var(--card);
+      border: 1.5px solid var(--card-border);
+      color: var(--muted);
+      border-radius: 10px;
+      padding: 8px 12px;
+      cursor: pointer;
+      font-family: inherit;
+      font-size: 0.75rem;
+      line-height: 1;
+      flex-shrink: 0;
+    }
+    .theme-btn:hover { color: var(--fg); border-color: var(--muted); }
+
     textarea {
       width: 100%;
       padding: 18px 20px;
@@ -73,7 +127,7 @@
       border-radius: var(--radius);
       background: var(--card);
       color: var(--fg);
-      font-family: 'DM Mono', monospace;
+      font-family: inherit;
       font-size: 0.88rem;
       outline: none;
       resize: none;
@@ -99,6 +153,7 @@
       gap: 10px;
       margin-bottom: 6px;
       align-items: center;
+      flex-wrap: wrap;
     }
     .pill-group {
       display: flex;
@@ -108,9 +163,9 @@
       background: var(--card);
     }
     .pill {
-      padding: 9px 18px;
-      font-family: 'DM Mono', monospace;
-      font-size: 0.76rem;
+      padding: 9px 14px;
+      font-family: inherit;
+      font-size: 0.74rem;
       border: none;
       background: transparent;
       color: var(--muted);
@@ -124,12 +179,13 @@
 
     .fetch-btn {
       flex: 1;
+      min-width: 120px;
       padding: 10px 20px;
       border: none;
       border-radius: 10px;
       background: var(--accent);
       color: #fff;
-      font-family: 'DM Mono', monospace;
+      font-family: inherit;
       font-size: 0.82rem;
       font-weight: 500;
       cursor: pointer;
@@ -175,7 +231,6 @@
       object-fit: cover;
       display: block;
     }
-    /* No-thumbnail icon */
     .card-thumb .no-thumb {
       width: 100%;
       height: 100%;
@@ -190,7 +245,6 @@
       opacity: 0.5;
     }
 
-    /* Shimmer skeleton for loading state */
     .card-thumb.loading {
       background: var(--shimmer);
       background-size: 200% 100%;
@@ -219,7 +273,7 @@
       justify-content: center;
     }
     .card-title {
-      font-family: 'Instrument Serif', serif;
+      font-family: Georgia, 'Times New Roman', serif;
       font-size: 1rem;
       line-height: 1.3;
       color: var(--fg);
@@ -249,7 +303,7 @@
       border-radius: 7px;
       background: var(--fg);
       color: var(--bg);
-      font-family: 'DM Mono', monospace;
+      font-family: inherit;
       font-size: 0.7rem;
       font-weight: 500;
       cursor: pointer;
@@ -257,15 +311,11 @@
       letter-spacing: 0.03em;
       text-transform: uppercase;
     }
-    .card-dl-btn:hover { background: #2d2d2a; }
+    .card-dl-btn:hover { opacity: 0.85; }
     .card-dl-btn:disabled { opacity: 0.4; cursor: not-allowed; }
     .card-dl-btn.done { background: var(--success); color: #fff; }
-    .card-dl-btn.error { background: var(--error); color: #fff; }
 
-    .card-status {
-      font-size: 0.68rem;
-      color: var(--muted);
-    }
+    .card-status { font-size: 0.68rem; color: var(--muted); }
     .card-status.downloading { color: var(--accent); }
     .card-status.done { color: var(--success); }
     .card-status.error { color: var(--error); }
@@ -276,7 +326,7 @@
       border-radius: 6px;
       background: transparent;
       color: var(--muted);
-      font-family: 'DM Mono', monospace;
+      font-family: inherit;
       font-size: 0.65rem;
       cursor: pointer;
       transition: all 0.2s;
@@ -284,14 +334,14 @@
     .q-chip.active {
       border-color: var(--fg);
       color: var(--fg);
-      background: rgba(26,26,24,0.04);
+      background: rgba(127, 127, 127, 0.12);
     }
     .q-chip:hover:not(.active) { border-color: var(--muted); }
+    .q-chip.incompatible { border-style: dashed; }
 
-    /* Error card */
     .card.card-error {
-      border-color: rgba(196, 61, 61, 0.2);
-      background: rgba(196, 61, 61, 0.03);
+      border-color: rgba(196, 61, 61, 0.3);
+      background: rgba(196, 61, 61, 0.04);
     }
     .card-error-icon {
       width: 100%;
@@ -302,10 +352,7 @@
       background: rgba(196, 61, 61, 0.08);
       color: var(--error);
     }
-    .card-error-icon svg {
-      width: 24px;
-      height: 24px;
-    }
+    .card-error-icon svg { width: 24px; height: 24px; }
     .card-error-msg {
       font-size: 0.72rem;
       color: var(--error);
@@ -319,12 +366,7 @@
       margin-top: 4px;
     }
 
-    /* Download all bar */
-    .dl-all-bar {
-      display: flex;
-      gap: 10px;
-      margin-top: 16px;
-    }
+    .dl-all-bar { display: flex; gap: 10px; margin-top: 16px; }
     .dl-all-btn {
       flex: 1;
       padding: 12px;
@@ -332,7 +374,7 @@
       border-radius: 10px;
       background: var(--fg);
       color: var(--bg);
-      font-family: 'DM Mono', monospace;
+      font-family: inherit;
       font-size: 0.82rem;
       font-weight: 500;
       cursor: pointer;
@@ -340,7 +382,7 @@
       letter-spacing: 0.04em;
       text-transform: uppercase;
     }
-    .dl-all-btn:hover { background: #2d2d2a; }
+    .dl-all-btn:hover { opacity: 0.85; }
     .dl-all-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 
     .spin {
@@ -353,31 +395,6 @@
       vertical-align: middle;
     }
     @keyframes spin { to { transform: rotate(360deg); } }
-
-    .footer {
-      margin-top: 48px;
-      text-align: center;
-      font-size: 0.68rem;
-      color: var(--muted);
-      letter-spacing: 0.05em;
-      text-transform: uppercase;
-      line-height: 1.8;
-    }
-
-    /* Mobile */
-    @media (max-width: 500px) {
-      .brand h1 { font-size: 3rem; }
-      .page { padding: 40px 16px 60px; }
-      .card { flex-direction: column; gap: 10px; }
-      .card-thumb {
-        width: 100%;
-        min-width: unset;
-        height: 160px;
-      }
-      .card-title { white-space: normal; }
-      .controls { flex-wrap: wrap; }
-      .fetch-btn { width: 100%; }
-    }
 
     /* Download progress */
     .card-progress {
@@ -417,7 +434,7 @@
       color: var(--muted);
       border-radius: 7px;
       padding: 5px 12px;
-      font-family: 'DM Mono', monospace;
+      font-family: inherit;
       font-size: 0.7rem;
       cursor: pointer;
       transition: all 0.2s;
@@ -425,27 +442,125 @@
       letter-spacing: 0.03em;
     }
     .card-cancel-btn:hover { color: var(--error); border-color: var(--error); }
+
+    /* History */
+    .history { margin-top: 48px; }
+    .history-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    .history-head h2 {
+      font-family: Georgia, 'Times New Roman', serif;
+      font-size: 1.1rem;
+      font-weight: 400;
+      color: var(--fg);
+    }
+    .history-head button {
+      background: none;
+      border: none;
+      color: var(--muted);
+      font-family: inherit;
+      font-size: 0.68rem;
+      cursor: pointer;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .history-head button:hover { color: var(--fg); }
+    .history-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 0;
+      border-bottom: 1px solid var(--card-border);
+      font-size: 0.72rem;
+    }
+    .history-item:last-child { border-bottom: none; }
+    .history-thumb {
+      width: 48px;
+      height: 32px;
+      border-radius: 5px;
+      overflow: hidden;
+      background: var(--card-border);
+      flex-shrink: 0;
+    }
+    .history-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .history-name {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--fg);
+    }
+    .history-meta {
+      color: var(--muted);
+      font-size: 0.65rem;
+      white-space: nowrap;
+    }
+    .history-item a {
+      color: var(--accent);
+      text-decoration: none;
+      font-size: 0.65rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      white-space: nowrap;
+    }
+    .history-item a:hover { text-decoration: underline; }
+    .history-item.removed .history-name { color: var(--muted); text-decoration: line-through; }
+    .history-empty { font-size: 0.7rem; color: var(--muted); }
+
+    .footer {
+      margin-top: 48px;
+      text-align: center;
+      font-size: 0.68rem;
+      color: var(--muted);
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      line-height: 1.8;
+    }
+
+    @media (max-width: 500px) {
+      .brand h1 { font-size: 3rem; }
+      .page { padding: 40px 16px 60px; }
+      .card { flex-direction: column; gap: 10px; }
+      .card-thumb { width: 100%; min-width: unset; height: 160px; }
+      .card-title { white-space: normal; }
+      .controls { flex-wrap: wrap; }
+      .fetch-btn { width: 100%; }
+    }
   </style>
 </head>
 <body>
   <div class="page">
     <div class="brand">
-      <h1>Re<em>Clip</em></h1>
-      <p>Free media downloader</p>
+      <div>
+        <h1>Re<em>Clip</em></h1>
+        <p>Free media downloader</p>
+      </div>
+      <button class="theme-btn" id="themeBtn" type="button" title="Toggle dark mode"
+              aria-label="Toggle dark mode">◐</button>
     </div>
 
-    <textarea id="urls" placeholder="Paste one or more URLs..." rows="2"></textarea>
+    <textarea id="urls" placeholder="Paste one or more URLs..." rows="2"
+              aria-label="Media URLs"></textarea>
     <p class="hint">Multiple links? Separate with spaces, commas, or newlines.</p>
 
     <div class="controls">
-      <div class="pill-group">
-        <button class="pill active" data-format="video" onclick="setFormat(this)">MP4</button>
-        <button class="pill" data-format="audio" onclick="setFormat(this)">MP3</button>
+      <div class="pill-group" id="formatPills" role="group" aria-label="Export format">
+        <button class="pill active" data-format="mp4" type="button">MP4</button>
+        <button class="pill" data-format="mkv" type="button">MKV</button>
+        <button class="pill" data-format="mov" type="button">MOV</button>
+        <button class="pill" data-format="mp3" type="button">MP3</button>
+        <button class="pill" data-format="m4a" type="button">M4A</button>
       </div>
-      <button class="fetch-btn" id="goBtn" onclick="go()">Fetch</button>
+      <button class="fetch-btn" id="goBtn" type="button">Fetch</button>
     </div>
 
     <div id="cards" class="cards"></div>
+
+    <section class="history" id="history"></section>
 
     <div class="footer">
       YouTube &middot; TikTok &middot; Instagram &middot; Twitter/X &middot; Reddit &middot; Facebook<br>
@@ -455,20 +570,42 @@
   </div>
 
   <script>
-    let currentFormat = 'video';
+    const AUDIO_FORMATS = new Set(['mp3', 'm4a', 'opus', 'flac', 'wav']);
+    const THEME_KEY = 'reclip-theme';
+
+    let currentFormat = 'mp4';
     let cardData = [];
     const pollers = new Map();
     let runId = 0;
 
-    function setFormat(btn) {
-      document.querySelectorAll('.pill').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      currentFormat = btn.dataset.format;
-      cardData.forEach((card, idx) => {
-        if (card.thumbnail !== undefined && card.status !== 'loading') renderCard(idx);
+    function isAudioFormat(format) {
+      return AUDIO_FORMATS.has(format);
+    }
+
+    // -- theme ------------------------------------------------------------
+    function applyTheme(theme) {
+      if (theme) {
+        document.documentElement.setAttribute('data-theme', theme);
+      } else {
+        document.documentElement.removeAttribute('data-theme');
+      }
+    }
+
+    function initTheme() {
+      let stored = null;
+      try { stored = localStorage.getItem(THEME_KEY); } catch { /* private mode */ }
+      applyTheme(stored);
+      document.getElementById('themeBtn').addEventListener('click', () => {
+        const current = document.documentElement.getAttribute('data-theme');
+        const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+        const effective = current || (prefersDark ? 'dark' : 'light');
+        const next = effective === 'dark' ? 'light' : 'dark';
+        applyTheme(next);
+        try { localStorage.setItem(THEME_KEY, next); } catch { /* ignore */ }
       });
     }
 
+    // -- helpers ----------------------------------------------------------
     function parseUrls(text) {
       return [...new Set(
         text.split(/[\s,]+/).map(u => u.trim()).filter(u => u.startsWith('http'))
@@ -488,6 +625,16 @@
       let value = n, unit = 0;
       while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++; }
       return `${value.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`;
+    }
+
+    function fmtDate(seconds) {
+      if (!seconds) return '';
+      const date = new Date(seconds * 1000);
+      const delta = (Date.now() - date.getTime()) / 1000;
+      if (delta < 60) return 'just now';
+      if (delta < 3600) return `${Math.floor(delta / 60)}m ago`;
+      if (delta < 86400) return `${Math.floor(delta / 3600)}h ago`;
+      return date.toLocaleDateString();
     }
 
     function esc(s) {
@@ -533,8 +680,42 @@
       }
     }
 
+    // -- metadata ---------------------------------------------------------
+    // Fetch a bounded number of URLs at a time instead of one after another
+    // (a long playlist otherwise takes minutes) but never unbounded, which
+    // would spawn a yt-dlp process per entry at once.
+    const METADATA_CONCURRENCY = 4;
+
+    async function mapWithLimit(items, limit, worker) {
+      const results = new Array(items.length);
+      let next = 0;
+      const runners = new Array(Math.min(limit, items.length)).fill(null).map(async () => {
+        while (true) {
+          const index = next++;
+          if (index >= items.length) return;
+          results[index] = await worker(items[index], index);
+        }
+      });
+      await Promise.all(runners);
+      return results;
+    }
+
+    // -- events -----------------------------------------------------------
     document.getElementById('urls').addEventListener('keydown', e => {
       if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); go(); }
+    });
+
+    document.getElementById('goBtn').addEventListener('click', go);
+
+    document.getElementById('formatPills').addEventListener('click', event => {
+      const btn = event.target.closest('.pill');
+      if (!btn) return;
+      document.querySelectorAll('.pill').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      currentFormat = btn.dataset.format;
+      cardData.forEach((card, idx) => {
+        if (card.status !== 'loading') renderCard(idx);
+      });
     });
 
     document.getElementById('cards').addEventListener('click', event => {
@@ -550,19 +731,26 @@
       else if (action === 'download-all') dlAll();
     });
 
+    document.getElementById('history').addEventListener('click', event => {
+      const target = event.target.closest('[data-history-action]');
+      if (!target) return;
+      if (target.dataset.historyAction === 'refresh') loadHistory();
+    });
+
     async function go() {
       const urls = parseUrls(document.getElementById('urls').value);
       if (!urls.length) return;
 
       const myRun = ++runId;
       const btn = document.getElementById('goBtn');
-      const container = document.getElementById('cards');
       btn.disabled = true;
       btn.textContent = 'Loading...';
+      const container = document.getElementById('cards');
       container.innerHTML = '';
       cardData = [];
       pollers.forEach(iv => clearInterval(iv));
       pollers.clear();
+      renderDownloadAll();
 
       const playlistErrors = new Map();
       for (let i = 0; i < urls.length; i++) {
@@ -589,45 +777,78 @@
 
       if (myRun !== runId) return;
 
-      for (let i = 0; i < urls.length; i++) {
-        const url = urls[i];
-        const idx = cardData.length;
+      // Placeholders first so the list order is stable while loading.
+      const entries = urls.map(url => {
         if (playlistErrors.has(url)) {
-          cardData.push({ url, status: 'info-error', error: playlistErrors.get(url) });
-          renderCard(idx);
-          continue;
+          return { url, cards: [{ error: playlistErrors.get(url) }] };
         }
-        cardData.push({ url, status: 'loading' });
-        renderCard(idx);
+        return { url, cards: [{}] };
+      });
+      entries.forEach(entry => entry.cards.forEach(() => cardData.push({ url: entry.url, status: 'loading' })));
+      cardData.forEach((_, idx) => renderCard(idx));
 
+      await mapWithLimit(entries, METADATA_CONCURRENCY, async (entry, entryIndex) => {
+        if (myRun !== runId) return;
+        const base = cardData.findIndex(card => card.url === entry.url && card.status === 'loading');
+        if (base < 0) return;
+        if (entry.cards.length === 1 && entry.cards[0].error) {
+          cardData[base] = { url: entry.url, status: 'info-error', error: entry.cards[0].error };
+          renderCard(base);
+          return;
+        }
         try {
           const res = await fetch('/api/info', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url }),
+            body: JSON.stringify({ url: entry.url }),
           });
           const data = await res.json();
           if (myRun !== runId) return;
           if (!res.ok || data.error) {
-            cardData[idx] = { ...cardData[idx], status: 'info-error', error: data.error };
+            cardData[base] = { url: entry.url, status: 'info-error', error: data.error };
+            renderCard(base);
+            return;
+          }
+          const videos = data.multiple && Array.isArray(data.videos) ? data.videos : null;
+          if (videos && videos.length > 1) {
+            // One card per video in the post; each downloads its own entry.
+            cardData.splice(base, 1, ...videos.map(video => ({
+              url: entry.url,
+              status: 'ready',
+              playlistIndex: video.playlist_index,
+              title: video.title || '',
+              thumbnail: video.thumbnail || '',
+              duration: video.duration,
+              uploader: video.uploader || '',
+              formats: video.formats || [],
+              audioFormats: video.audio_formats || [],
+              selectedFormatId: video.formats?.[0]?.id || null,
+              selectedAudioId: video.audio_formats?.[0]?.id || null,
+            })));
+            // Rebuild the list so card order matches the data order.
+            document.getElementById('cards').innerHTML = '';
+            cardData.forEach((_, idx) => renderCard(idx));
           } else {
-            cardData[idx] = {
-              ...cardData[idx],
+            cardData[base] = {
+              url: entry.url,
               status: 'ready',
               title: data.title || '',
               thumbnail: data.thumbnail || '',
               duration: data.duration,
               uploader: data.uploader || '',
               formats: data.formats || [],
+              audioFormats: data.audio_formats || [],
               selectedFormatId: data.formats?.[0]?.id || null,
+              selectedAudioId: data.audio_formats?.[0]?.id || null,
             };
+            renderCard(base);
           }
         } catch (err) {
           if (myRun !== runId) return;
-          cardData[idx] = { ...cardData[idx], status: 'info-error', error: err.message };
+          cardData[base] = { url: entry.url, status: 'info-error', error: err.message };
+          renderCard(base);
         }
-        renderCard(idx);
-      }
+      });
 
       if (myRun !== runId) return;
       renderDownloadAll();
@@ -635,8 +856,9 @@
       btn.textContent = 'Fetch';
     }
 
+    // -- rendering --------------------------------------------------------
     function thumbHtmlFor(card) {
-      if (currentFormat === 'audio') {
+      if (isAudioFormat(currentFormat)) {
         return `<div class="no-thumb" style="color:var(--accent)"><svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="5 3 19 12 5 21 5 3"/></svg></div>`;
       }
       if (card.thumbnail) {
@@ -645,8 +867,30 @@
       return `<div class="no-thumb"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="20" rx="2"/><circle cx="8" cy="8" r="1.5"/><path d="m21 15-5-5L5 21"/></svg></div>`;
     }
 
+    function chipsFor(idx, card) {
+      if (card.status !== 'ready') return '';
+      if (isAudioFormat(currentFormat)) {
+        if (!card.audioFormats || card.audioFormats.length < 2) return '';
+        return card.audioFormats.map(option => {
+          const active = option.id === card.selectedAudioId ? ' active' : '';
+          return `<button class="q-chip${active}" data-action="pick" data-idx="${idx}" ` +
+            `data-format-id="${escAttr(option.id)}">${esc(option.label)}</button>`;
+        }).join('');
+      }
+      if (!card.formats || card.formats.length < 2) return '';
+      return card.formats.map(option => {
+        const active = option.id === card.selectedFormatId ? ' active' : '';
+        const warn = option.compatible === false
+          ? ' incompatible" title="This codec may not play everywhere'
+          : '';
+        return `<button class="q-chip${active}${warn}" data-action="pick" ` +
+          `data-idx="${idx}" data-format-id="${escAttr(option.id)}">${esc(option.label)}</button>`;
+      }).join('');
+    }
+
     function renderCard(idx) {
       const c = cardData[idx];
+      if (!c) return;
       let el = document.getElementById(`card-${idx}`);
       if (!el) {
         el = document.createElement('div');
@@ -685,21 +929,11 @@
       }
 
       el.className = 'card';
-      const isAudio = currentFormat === 'audio';
-
-      let qualityChips = '';
-      if (!isAudio && c.formats && c.formats.length > 1 && c.status === 'ready') {
-        qualityChips = c.formats.map(f => {
-          const active = f.id === c.selectedFormatId ? ' active' : '';
-          const hint = f.compatible === false ? ' title="This codec may not play everywhere"' : '';
-          return `<button class="q-chip${active}" data-action="pick" data-idx="${idx}" ` +
-            `data-format-id="${escAttr(f.id)}"${hint}>${esc(f.label)}</button>`;
-        }).join('');
-      }
-
+      const chips = chipsFor(idx, c);
       let actionHtml = '';
+
       if (c.status === 'ready') {
-        actionHtml = `<button class="card-dl-btn" data-action="download" data-idx="${idx}">Download</button>${qualityChips}`;
+        actionHtml = `<button class="card-dl-btn" data-action="download" data-idx="${idx}">Download</button>${chips}`;
       } else if (c.status === 'downloading') {
         actionHtml = `<span class="card-status downloading"><span class="spin"></span> ${esc(c.stageLabel || 'Downloading...')}</span>` +
           `<button class="card-cancel-btn" data-action="cancel" data-idx="${idx}">Cancel</button>`;
@@ -707,17 +941,20 @@
         actionHtml = `<button class="card-dl-btn done" data-action="save" data-idx="${idx}">Save</button>` +
           `<span class="card-status done">${esc(c.filename || '')}</span>`;
       } else if (c.status === 'error') {
-        const resumeLabel = c.canResume ? 'Resume' : 'Retry';
-        const resumeAction = c.canResume ? 'resume' : 'download';
-        actionHtml = `<button class="card-dl-btn" data-action="${resumeAction}" data-idx="${idx}">${resumeLabel}</button>` +
+        const label = c.canResume ? 'Resume' : 'Retry';
+        const action = c.canResume ? 'resume' : 'download';
+        actionHtml = `<button class="card-dl-btn" data-action="${action}" data-idx="${idx}">${label}</button>` +
           `<span class="card-status error">${esc(friendlyError(c.error || 'Download failed'))}</span>`;
       }
+
+      const meta = [c.uploader, c.duration ? fmtDur(c.duration) : '',
+        c.playlistIndex ? `video ${c.playlistIndex}` : ''].filter(Boolean).join(' · ');
 
       el.innerHTML = `
         <div class="card-thumb">${thumbHtmlFor(c)}</div>
         <div class="card-body">
           <div class="card-title">${esc(c.title || 'Untitled')}</div>
-          <div class="card-meta">${esc(c.uploader)}${c.duration ? ' · ' + fmtDur(c.duration) : ''}</div>
+          <div class="card-meta">${esc(meta)}</div>
           <div class="card-actions">${actionHtml}</div>
           ${c.status === 'downloading' ? `
           <div class="card-progress" id="prog-${idx}">
@@ -766,10 +1003,13 @@
     }
 
     function pickFormat(idx, formatId) {
-      cardData[idx].selectedFormatId = formatId;
+      const card = cardData[idx];
+      if (isAudioFormat(currentFormat)) card.selectedAudioId = formatId;
+      else card.selectedFormatId = formatId;
       renderCard(idx);
     }
 
+    // -- downloading ------------------------------------------------------
     async function startDownload(idx, resume) {
       const c = cardData[idx];
       c.status = 'downloading';
@@ -783,7 +1023,7 @@
       const body = resume ? {} : {
         url: c.url,
         format: currentFormat,
-        format_id: c.selectedFormatId,
+        format_id: isAudioFormat(currentFormat) ? c.selectedAudioId : c.selectedFormatId,
         playlist_index: c.playlistIndex || undefined,
       };
 
@@ -839,12 +1079,15 @@
             c.filename = data.filename;
             renderCard(idx);
             saveCard(idx);
+            loadHistory();
           } else if (data.state === 'failed' || data.state === 'cancelled') {
             clearInterval(iv);
             pollers.delete(idx);
             c.status = 'error';
             c.error = data.error || 'Download failed';
+            c.canResume = data.can_resume;
             renderCard(idx);
+            loadHistory();
           } else {
             if (data.state === 'processing') c.stageLabel = 'Processing...';
             else if (data.state === 'cancelling') c.stageLabel = 'Cancelling...';
@@ -890,6 +1133,47 @@
         .forEach(({ idx }) => dlCard(idx));
       if (btn) { btn.disabled = false; btn.textContent = 'Download All'; }
     }
+
+    // -- history ----------------------------------------------------------
+    async function loadHistory() {
+      const container = document.getElementById('history');
+      try {
+        const res = await fetch('/api/history');
+        const data = await res.json();
+        renderHistory(container, data.jobs || []);
+      } catch {
+        renderHistory(container, []);
+      }
+    }
+
+    function renderHistory(container, jobs) {
+      if (!jobs.length) {
+        container.innerHTML = '<div class="history-head"><h2>Recent clips</h2>' +
+          '<button type="button" data-history-action="refresh">Refresh</button></div>' +
+          '<p class="history-empty">Nothing downloaded yet.</p>';
+        return;
+      }
+      const rows = jobs.map(job => {
+        const removed = job.available === false;
+        const thumb = job.thumbnail_url
+          ? `<img src="${escAttr(job.thumbnail_url)}" alt="" loading="lazy">`
+          : '';
+        const link = removed
+          ? '<span class="history-meta">removed</span>'
+          : `<a href="${escAttr(job.download_url || '')}">save</a>`;
+        const size = job.size_bytes ? fmtBytes(job.size_bytes) : '';
+        const meta = [size, fmtDate(job.created_at)].filter(Boolean).join(' · ');
+        return `<div class="history-item${removed ? ' removed' : ''}">` +
+          `<div class="history-thumb">${thumb}</div>` +
+          `<span class="history-name">${esc(job.filename || job.title || job.job_id)}</span>` +
+          `<span class="history-meta">${esc(meta)}</span>${link}</div>`;
+      }).join('');
+      container.innerHTML = '<div class="history-head"><h2>Recent clips</h2>' +
+        '<button type="button" data-history-action="refresh">Refresh</button></div>' + rows;
+    }
+
+    initTheme();
+    loadHistory();
   </script>
 </body>
 </html>
