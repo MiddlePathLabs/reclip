@@ -155,6 +155,41 @@ def test_cookies_file_inside_the_download_directory_is_refused(tmp_path, monkeyp
         load_settings()
 
 
+def test_prefixed_settings_are_read_by_their_exact_names(tmp_path, monkeypatch):
+    """`RECLIP_PROXY` and friends must work where the environment is case-sensitive.
+
+    A lookup by a lowercase name ("RECLIP_proxy") found nothing on Linux, where
+    environment names are case-sensitive, and everything on Windows, where they
+    are not — so cookies, proxy, user agent and the yt-dlp path were silently
+    ignored in the container while the suite passed locally. This installs a
+    case-sensitive mapping, which is what POSIX has, so it fails either way when
+    a name is wrong.
+    """
+    from reclip import config
+
+    cookie = tmp_path / "cookies.txt"
+    cookie.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+
+    environ = {
+        key: value
+        for key, value in config.os.environ.items()
+        if not key.upper().startswith("RECLIP_")
+    }
+    environ.update({
+        "RECLIP_COOKIES_FILE": str(cookie),
+        "RECLIP_PROXY": "http://proxy.example:3128",
+        "RECLIP_USER_AGENT": "ReClip/1.0",
+        "RECLIP_YTDLP_BIN": "/opt/bin/yt-dlp",
+    })
+    monkeypatch.setattr(config.os, "environ", environ)
+
+    loaded = config.load_settings()
+    assert loaded.cookies_file == cookie
+    assert loaded.proxy == "http://proxy.example:3128"
+    assert loaded.user_agent == "ReClip/1.0"
+    assert loaded.ytdlp_bin == "/opt/bin/yt-dlp"
+
+
 # -- codec preference -----------------------------------------------------
 
 

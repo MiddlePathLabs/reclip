@@ -37,10 +37,10 @@ def _env(name):
 # Names we accept without the RECLIP_ prefix because upstream PRs and existing
 # deployments already use them; RECLIP_* always wins.
 _EXTRA_ENV = {
-    "cookies_file": "YTDLP_COOKIES_FILE",
-    "proxy": "YTDLP_PROXY",
-    "user_agent": "YTDLP_USER_AGENT",
-    "ytdlp_bin": "YT_DLP_BIN",
+    "COOKIES_FILE": "YTDLP_COOKIES_FILE",
+    "PROXY": "YTDLP_PROXY",
+    "USER_AGENT": "YTDLP_USER_AGENT",
+    "YTDLP_BIN": "YT_DLP_BIN",
 }
 
 
@@ -232,7 +232,7 @@ def load_settings() -> Settings:
             f"{_ENV_PREFIX}LOG_LEVEL must be one of {', '.join(sorted(_LOG_LEVELS))}, got {level!r}"
         )
 
-    cookies_raw = _env("cookies_file")
+    cookies_raw = _env("COOKIES_FILE")
     cookies_file = None
     if cookies_raw:
         cookies_file = Path(os.path.expanduser(cookies_raw))
@@ -292,9 +292,9 @@ def load_settings() -> Settings:
         session_max_age=_int("SESSION_MAX_AGE", 604800, minimum=60),
         cookie_secure=_flag("COOKIE_SECURE", False),
         cookies_file=cookies_file,
-        proxy=_env("proxy"),
-        user_agent=_env("user_agent"),
-        ytdlp_bin=_env("ytdlp_bin"),
+        proxy=_env("PROXY"),
+        user_agent=_env("USER_AGENT"),
+        ytdlp_bin=_env("YTDLP_BIN"),
         extra_ytdlp_args=_extra_args("YTDLP_ARGS"),
     )
     return settings
