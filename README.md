@@ -113,14 +113,27 @@ With a key configured, ReClip also protects itself against:
 
 ## Storage, quotas and retention
 
-ReClip only ever deletes a **completed** download automatically. A job that
-failed, was cancelled, or was interrupted by a restart keeps its partial file,
-because that file is what a resume continues from.
+Finished media is stored directly in the download directory as
+`Video Title [job_id].ext` (the title is sanitized, the job id prevents
+collisions, the real media extension is kept); partial downloads live in
+`.incoming/<job_id>/` until they finish. Older downloads named `<job_id>.ext`
+keep working and are never renamed.
+
+ReClip only ever deletes a **completed** download automatically, and both the
+quota and the TTL are **unset by default** — nothing is removed unless you ask
+for it. A job that failed, was cancelled, or was interrupted by a restart keeps
+its partial file, because that file is what a resume continues from.
+
+Files in the download directory that no job in the database references (your
+own media, or files left behind by a lost database) are **never deleted by
+default**: the sweeper only reports them (`untracked` in its log output). A
+filename alone is never treated as proof of ownership.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `RECLIP_MAX_STORAGE_BYTES` | unset | Delete the oldest finished media until under this size (`500MB`, `2G`, …) |
 | `RECLIP_RETENTION_HOURS` | unset | Delete finished media older than this |
+| `RECLIP_DELETE_UNTRACKED` | `false` | Allow deleting untracked files, and only those the database proves belonged to a deleted job; otherwise they are only reported |
 | `RECLIP_SWEEP_INTERVAL` | `300` | Seconds between retention passes |
 | `RECLIP_MAX_DOWNLOADS` | `3` | Concurrent downloads |
 | `RECLIP_MAX_PROBES` | `4` | Concurrent metadata fetches |
@@ -128,6 +141,42 @@ because that file is what a resume continues from.
 When media is removed by a quota or TTL the job row stays, so the history still
 shows what was downloaded and marks the file as removed. `GET /api/storage`
 reports what is in use.
+
+## NAS and Docker (Arcane)
+
+ReClip runs as the non-root `reclip` user (UID/GID 1000) and never modifies
+permissions recursively — not on the image and not on mounted volumes, so a
+NAS bind mount keeps its own ownership. Point the media directory at the NAS
+share and keep the job database on a separate local Docker volume:
+
+```yaml
+services:
+  reclip:
+    image: ghcr.io/<owner>/reclip:latest   # or: build: .
+    container_name: reclip
+    user: "1000:1000"                      # non-root; match the NAS share to this UID/GID
+    ports:
+      - "8899:8899"
+    environment:
+      RECLIP_DATA_DIR: /app/data           # SQLite lives on the local volume below
+      RECLIP_AUTO_BROWSER_DOWNLOAD: "false"  # downloads stay server-side
+      # Leave unset unless you really want automatic deletion:
+      # RECLIP_MAX_STORAGE_BYTES: 50G
+      # RECLIP_RETENTION_HOURS: 720
+      # RECLIP_DELETE_UNTRACKED: "false"   # untracked NAS files are only reported
+    volumes:
+      - /mnt/NAS/ReClip:/app/downloads     # permanent media library on the NAS
+      - reclip-data:/app/data              # job database, separate from the media
+    restart: unless-stopped
+
+volumes:
+  reclip-data:
+```
+
+In [Arcane](https://getarcane.app), create a project from this Compose file
+(or paste it into a new stack) and deploy; set the same environment variables
+in the UI if you prefer. Make sure the NAS share is writable by UID 1000 on the
+NAS itself — the container will not (and must not) chmod it for you.
 
 ## Operations
 
@@ -193,6 +242,7 @@ All settings are environment variables.
 | `RECLIP_COOKIES_FILE` | unset | Netscape `cookies.txt` for authenticated sites |
 | `RECLIP_PROXY` | unset | Proxy passed to yt-dlp |
 | `RECLIP_WRITE_THUMBNAILS` | `true` | Cache thumbnails for the history list |
+| `RECLIP_AUTO_BROWSER_DOWNLOAD` | `false` | Let the web UI auto-save finished downloads to the browser; when `false` only the manual Save button downloads |
 | `RECLIP_COOKIE_SECURE` | `false` | Mark the session cookie `Secure` (set it behind HTTPS) |
 | `RECLIP_HISTORY_LIMIT` | `100` | Entries returned by the history endpoint |
 | `RECLIP_YTDLP_BIN` | unset | Use a specific yt-dlp executable |

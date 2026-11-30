@@ -29,9 +29,13 @@ COPY . .
 # "Syntax error: end of file unexpected".
 RUN sed -i 's/\r$//' /app/docker-entrypoint.sh /app/reclip.sh
 
+# Non-root execution as UID/GID 1000. Permissions are set on the app and the
+# two data directories only — never recursively, and never on a mounted
+# volume: a bind-mounted NAS share at /app/downloads keeps its own ownership,
+# so align the share with UID 1000 on the NAS itself.
 RUN useradd -m -u 1000 reclip && \
     mkdir -p /app/downloads /app/data && \
-    chown -R reclip:reclip /app
+    chown reclip:reclip /app /app/downloads /app/data
 USER reclip
 
 # Put the reclip user's --user installs first so startup yt-dlp updates take

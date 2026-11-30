@@ -3,11 +3,16 @@ services:
     build: .
     image: reclip:latest
     container_name: reclip
+    # Non-root (the image's reclip user, UID/GID 1000). For a NAS bind mount
+    # use  - /mnt/NAS/ReClip:/app/downloads  and make the share writable by
+    # UID/GID 1000 on the NAS; the container never chmods mounted directories.
+    user: "1000:1000"
     ports:
       - "8899:8899"
     volumes:
       # Media and the job database live on separate volumes: wiping downloads
-      # must never take the job history with it.
+      # must never take the job history with it. Bind-mount the media share
+      # here in production (see README "NAS and Docker").
       - reclip-downloads:/app/downloads
       - reclip-data:/app/data
     restart: unless-stopped
