@@ -1,0 +1,20 @@
+# Shell scripts must keep LF endings: a CRLF checkout breaks /bin/sh with
+# "Syntax error: end of file unexpected", and a Python shebang stops working.
+*.sh            text eol=lf
+*.py            text eol=lf
+Dockerfile      text eol=lf
+*.yml           text eol=lf
+*.yaml          text eol=lf
+*.md            text eol=lf
+*.html          text eol=lf
+*.txt           text eol=lf
+*.sql           text eol=lf
+tests/fixtures/* text eol=lf
+
+# Media and fonts are binary.
+*.mp4           binary
+*.mov           binary
+*.webm          binary
+*.png           binary
+*.jpg           binary
+*.woff2         binary

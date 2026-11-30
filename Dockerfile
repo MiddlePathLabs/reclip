@@ -24,6 +24,11 @@ RUN pip install --no-cache-dir -r requirements.txt gunicorn
 
 COPY . .
 
+# Belt and braces for a Windows checkout: .gitattributes keeps these LF in git,
+# but an existing working tree may still have CRLF, which breaks /bin/sh with
+# "Syntax error: end of file unexpected".
+RUN sed -i 's/\r$//' /app/docker-entrypoint.sh /app/reclip.sh
+
 RUN useradd -m -u 1000 reclip && \
     mkdir -p /app/downloads /app/data && \
     chown -R reclip:reclip /app
