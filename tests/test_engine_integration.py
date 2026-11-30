@@ -47,7 +47,7 @@ def argv_log(tmp_path, monkeypatch):
     return path
 
 
-def test_download_completes_and_moves_the_file(engine, settings, argv_log):
+def test_download_completes_and_moves_the_file(engine, settings, store, argv_log):
     job = engine.create({"url": "https://example.com/v", "format": "video"})
     status = _wait(engine, job["job_id"])
 
@@ -56,7 +56,7 @@ def test_download_completes_and_moves_the_file(engine, settings, argv_log):
     assert status["size_bytes"] == 2048
     assert status["progress"] is not None
 
-    stored = settings.download_dir / f"{job['job_id']}.mp4"
+    stored = settings.download_dir / store.get(job["job_id"])["final_relpath"]
     assert stored.exists()
     assert engine.file_path(job["job_id"]) == stored.resolve()
     # The working directory is removed once the media has been moved out.
@@ -179,7 +179,7 @@ def test_audio_download_uses_the_audio_command(engine, settings, argv_log):
     assert "-x" in download and "mp3" in download
 
 
-def test_concurrent_downloads_stay_isolated(engine, settings):
+def test_concurrent_downloads_stay_isolated(engine, settings, store):
     jobs = [
         engine.create({"url": f"https://example.com/v{index}", "format": "video"})
         for index in range(3)
@@ -187,7 +187,7 @@ def test_concurrent_downloads_stay_isolated(engine, settings):
     for job in jobs:
         assert _wait(engine, job["job_id"])["state"] == "completed"
     stored = {path.name for path in settings.download_dir.glob("*.mp4")}
-    assert stored == {f"{job['job_id']}.mp4" for job in jobs}
+    assert stored == {store.get(job["job_id"])["final_relpath"] for job in jobs}
 
 
 def test_a_title_with_a_newline_produces_a_safe_filename(engine, monkeypatch):

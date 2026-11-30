@@ -84,7 +84,7 @@ def test_unsupported_format_is_rejected(client, fake_engine):
     assert response.status_code == 400
 
 
-def test_download_runs_to_completion(client, fake_engine, settings):
+def test_download_runs_to_completion(client, fake_engine, settings, store):
     response = client.post("/api/download", json={"url": "https://example.com/v",
                                                   "format": "video"})
     assert response.status_code == 200
@@ -93,7 +93,7 @@ def test_download_runs_to_completion(client, fake_engine, settings):
     assert final["state"] == "completed"
     assert final["filename"] == "Sample.mp4"
     assert final["size_bytes"] == 32
-    assert (settings.download_dir / f"{job_id}.mp4").exists()
+    assert (settings.download_dir / store.get(job_id)["final_relpath"]).exists()
     # The per-job working directory is removed once the file is moved out.
     assert not (settings.download_dir / ".incoming" / job_id).exists()
 
@@ -175,10 +175,10 @@ def test_cancel_of_a_finished_job_conflicts(client, fake_engine):
     assert client.post(f"/api/jobs/{job_id}/cancel").status_code == 409
 
 
-def test_delete_removes_the_file(client, fake_engine, settings):
+def test_delete_removes_the_file(client, fake_engine, settings, store):
     job_id = client.post("/api/download", json={"url": "https://example.com/v"}).get_json()["job_id"]
     _wait(client, job_id)
-    stored = settings.download_dir / f"{job_id}.mp4"
+    stored = settings.download_dir / store.get(job_id)["final_relpath"]
     assert stored.exists()
     assert client.delete(f"/api/jobs/{job_id}").status_code == 200
     assert not stored.exists()

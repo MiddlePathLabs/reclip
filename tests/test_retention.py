@@ -144,7 +144,7 @@ def test_downloads_are_bounded_and_reject_when_saturated(engine, monkeypatch):
 def test_retention_expires_old_completed_media_but_keeps_the_row(engine, settings, store):
     status = _download(engine)
     job_id = status["job_id"]
-    stored = settings.download_dir / f"{job_id}.mp4"
+    stored = settings.download_dir / store.get(job_id)["final_relpath"]
     assert stored.exists()
 
     store.update(job_id, finished_at=time.time() - 10 * 3600)
@@ -164,7 +164,7 @@ def test_retention_leaves_recent_media_alone(engine, settings, store):
     status = _download(engine)
     sweeper = RetentionSweeper(dataclasses.replace(settings, retention_hours=24), store)
     assert sweeper.sweep()["expired"] == 0
-    assert (settings.download_dir / f"{status['job_id']}.mp4").exists()
+    assert (settings.download_dir / store.get(status["job_id"])["final_relpath"]).exists()
 
 
 def test_retention_never_deletes_a_resumable_partial(engine, settings, store, monkeypatch):
@@ -190,6 +190,8 @@ def test_retention_never_deletes_a_resumable_partial(engine, settings, store, mo
 def test_quota_expires_the_oldest_media_first(engine, settings, store):
     first = _download(engine, "https://example.com/1")
     second = _download(engine, "https://example.com/2")
+    first_path = settings.download_dir / store.get(first["job_id"])["final_relpath"]
+    second_path = settings.download_dir / store.get(second["job_id"])["final_relpath"]
     store.update(first["job_id"], finished_at=time.time() - 100)
     store.update(second["job_id"], finished_at=time.time() - 50)
 
@@ -199,8 +201,8 @@ def test_quota_expires_the_oldest_media_first(engine, settings, store):
     result = sweeper.sweep()
 
     assert result["quota_exceeded"] is True
-    assert not (settings.download_dir / f"{first['job_id']}.mp4").exists()
-    assert (settings.download_dir / f"{second['job_id']}.mp4").exists()
+    assert not first_path.exists()
+    assert second_path.exists()
 
 
 def test_quota_is_not_applied_when_unset(engine, settings, store):

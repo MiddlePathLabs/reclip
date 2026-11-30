@@ -219,12 +219,13 @@ def test_audio_options_are_listed_best_first(sample_info):
 
 
 @pytest.mark.parametrize("export", ["mkv", "mov"])
-def test_video_exports_complete_with_the_right_container(engine, settings, export, argv_log):
+def test_video_exports_complete_with_the_right_container(engine, settings, store, export, argv_log):
     job = engine.create({"url": "https://example.com/v", "format": export})
     status = _wait(engine, job["job_id"])
     assert status["state"] == "completed", status.get("error")
     assert status["filename"].endswith(f".{export}")
-    assert (settings.download_dir / f"{job['job_id']}.{export}").exists()
+    assert (settings.download_dir / store.get(job["job_id"])["final_relpath"]).exists()
+    assert store.get(job["job_id"])["final_relpath"].endswith(f".{export}")
 
 
 @pytest.mark.parametrize("export", ["m4a", "flac"])
@@ -270,10 +271,10 @@ def test_history_reads_completed_jobs_from_the_database(engine, settings):
     assert entry["created_at"] is not None
 
 
-def test_history_reports_a_removed_file(engine, settings):
+def test_history_reports_a_removed_file(engine, settings, store):
     job = engine.create({"url": "https://example.com/v", "format": "mp4"})
     _wait(engine, job["job_id"])
-    (settings.download_dir / f"{job['job_id']}.mp4").unlink()
+    (settings.download_dir / store.get(job["job_id"])["final_relpath"]).unlink()
     assert engine.history()[0]["available"] is False
 
 

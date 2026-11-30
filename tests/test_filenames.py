@@ -85,3 +85,80 @@ def test_extension_of_stored_path():
     assert filenames.extension_of("abc.mp4") == ".mp4"
     assert filenames.extension_of("abc.MKV") == ".mkv"
     assert filenames.extension_of("") == ""
+
+
+# -- physical (on-disk) names ----------------------------------------------
+
+
+def test_physical_filename_is_title_job_id_and_extension():
+    name = filenames.build_physical_filename("My Clip", JOB_ID, ".mp4")
+    assert name == f"My Clip [{JOB_ID}].mp4"
+
+
+def test_physical_filename_sanitizes_the_title():
+    name = filenames.build_physical_filename("a/b: c\nd", JOB_ID, ".mkv")
+    assert name == f"a_b_ c d [{JOB_ID}].mkv"
+    assert "/" not in name and "\\" not in name and "\n" not in name
+
+
+def test_physical_filename_char_budget_counts_the_suffix():
+    name = filenames.build_physical_filename("a" * 400, JOB_ID, ".mp4", max_chars=100)
+    assert len(name) <= 100
+    assert name.endswith(f" [{JOB_ID}].mp4")
+
+
+def test_physical_filename_byte_budget_counts_suffix_and_extension():
+    name = filenames.build_physical_filename("é" * 400, JOB_ID, ".mp4",
+                                             max_chars=100, max_bytes=180)
+    assert len(name.encode("utf-8")) <= 180
+    assert name.endswith(f" [{JOB_ID}].mp4")
+
+
+def test_physical_filename_disambiguator():
+    name = filenames.build_physical_filename("Clip", JOB_ID, ".mp4", disambiguator=2)
+    assert name == f"Clip [{JOB_ID}] (2).mp4"
+    assert len(name.encode("utf-8")) <= 180
+
+
+def test_physical_filename_empty_title_falls_back():
+    name = filenames.build_physical_filename("", JOB_ID, ".mp4")
+    assert name == f"download-{JOB_ID[:8]} [{JOB_ID}].mp4"
+
+
+def test_physical_filename_duplicate_extension_is_not_doubled():
+    name = filenames.build_physical_filename("clip.mp4", JOB_ID, ".mp4")
+    assert name == f"clip [{JOB_ID}].mp4"
+
+
+@pytest.mark.parametrize("extension", [".exe", ".sh", ".part", ""])
+def test_physical_filename_rejects_non_media_extensions(extension):
+    with pytest.raises(filenames.InvalidFilename):
+        filenames.build_physical_filename("title", JOB_ID, extension)
+
+
+def test_physical_filename_rejects_invalid_job_id():
+    with pytest.raises(filenames.InvalidFilename):
+        filenames.build_physical_filename("title", "nope", ".mp4")
+
+
+# -- tracing a stored name back to a job ------------------------------------
+
+
+def test_job_id_of_stored_name_understands_the_new_convention():
+    assert filenames.job_id_of_stored_name(f"My Clip [{JOB_ID}].mp4") == JOB_ID
+    assert filenames.job_id_of_stored_name(f"My Clip [{JOB_ID}] (3).webm") == JOB_ID
+    assert filenames.job_id_of_stored_name(f"视频 [{JOB_ID}].mkv") == JOB_ID
+
+
+def test_job_id_of_stored_name_understands_legacy_names():
+    assert filenames.job_id_of_stored_name(f"{JOB_ID}.mp4") == JOB_ID
+    assert filenames.job_id_of_stored_name(f"{JOB_ID}-thumb.jpg") == JOB_ID
+
+
+def test_job_id_of_stored_name_rejects_unrelated_names():
+    assert filenames.job_id_of_stored_name("holiday video.mp4") is None
+    assert filenames.job_id_of_stored_name("notes.txt") is None
+    assert filenames.job_id_of_stored_name("clip [not-a-job].mp4") is None
+    assert filenames.job_id_of_stored_name("") is None
+    assert filenames.job_id_of_stored_name("../escape.mp4") is None
+    assert filenames.job_id_of_stored_name(None) is None

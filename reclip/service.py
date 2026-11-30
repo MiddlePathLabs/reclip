@@ -490,8 +490,8 @@ class JobService:
         expected = resolved.get("extension") or ".mp4"
         source = _resolve_output(task_dir, reported_path, expected)
         root = self.settings.download_dir.resolve()
-        target_name = f"{job_id}{source.suffix.lower()}"
-        target = root / target_name
+        ext = source.suffix.lower()
+        target_name, target = self._physical_target(root, job, job_id, ext)
 
         try:
             # The atomic rename is what makes "finished" trustworthy, so insist
@@ -520,12 +520,12 @@ class JobService:
 
         try:
             filename = filenames.build_filename(
-                job.get("title"), job_id, source.suffix.lower(),
+                job.get("title"), job_id, ext,
                 max_chars=self.settings.filename_max_chars,
                 max_bytes=self.settings.filename_max_bytes,
             )
         except filenames.InvalidFilename:
-            filename = f"{job_id}{source.suffix.lower()}"
+            filename = f"{job_id}{ext}"
 
         return {
             "relative_path": target_name,
@@ -533,6 +533,39 @@ class JobService:
             "size_bytes": size,
             "thumbnail_relpath": thumbnail_relpath,
         }
+
+    def _physical_target(self, root, job, job_id, ext):
+        """Pick the physical ``Title [job_id].ext`` name in the download root.
+
+        The job id makes the name unique per job, but a file with that exact
+        name can still pre-exist (a crashed finalization, or a user's own file
+        on a NAS). An existing file is only ever replaced when the job row
+        itself references it; anything else is left untouched and a
+        `` (n)`` disambiguator is used instead, so finalization can never
+        overwrite an unrelated file.
+        """
+        referenced = job.get("final_relpath")
+        for disambiguator in range(0, 1000):
+            try:
+                name = filenames.build_physical_filename(
+                    job.get("title"), job_id, ext,
+                    max_chars=self.settings.filename_max_chars,
+                    max_bytes=self.settings.filename_max_bytes,
+                    disambiguator=disambiguator,
+                )
+            except filenames.InvalidFilename:
+                # Only reachable with an unsupported extension or a byte
+                # budget too small for the suffix; keep the legacy name.
+                if disambiguator == 0:
+                    name = f"{job_id}{ext}"
+                else:
+                    break
+            candidate = root / name
+            if not candidate.exists() or name == referenced:
+                return name, candidate
+        raise ReclipError(
+            "Could not find a free filename for the download", code="storage_error"
+        )
 
     # -- cleanup ----------------------------------------------------------
     def _clear_incoming(self, job_id):
