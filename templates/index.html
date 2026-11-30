@@ -608,6 +608,11 @@
   <script>
     const AUDIO_FORMATS = new Set(['mp3', 'm4a', 'opus', 'flac', 'wav']);
     const THEME_KEY = 'reclip-theme';
+    // Server-only downloads by default: a finished card shows a manual Save
+    // button and nothing is fetched into the browser's download folder unless
+    // the operator enables RECLIP_AUTO_BROWSER_DOWNLOAD. History rendering and
+    // page refreshes never trigger a download either way.
+    const AUTO_BROWSER_DOWNLOAD = {{ 'true' if auto_browser_download else 'false' }};
 
     let currentFormat = 'mp4';
     let cardData = [];
@@ -1164,7 +1169,7 @@
             c.status = 'done';
             c.filename = data.filename;
             renderCard(idx);
-            saveCard(idx);
+            if (AUTO_BROWSER_DOWNLOAD) saveCard(idx);
             loadHistory();
           } else if (data.state === 'failed' || data.state === 'cancelled') {
             clearInterval(iv);

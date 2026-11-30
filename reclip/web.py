@@ -105,7 +105,9 @@ def _register_errors(app):
     def handle_404(_error):
         if request.path.startswith("/api/"):
             return jsonify({"error": "Not found", "code": "not_found"}), 404
-        return render_template("index.html"), 404
+        return render_template("index.html",
+                               auto_browser_download=app.config["RECLIP_SETTINGS"]
+                               .auto_browser_download), 404
 
     @app.errorhandler(405)
     def handle_405(_error):
@@ -190,7 +192,11 @@ def _register_routes(app):
 
     @app.get("/")
     def index():
-        return render_template("index.html")
+        # Downloads stay server-side unless the operator explicitly opts in;
+        # the page only ever auto-saves when this flag is on.
+        return render_template(
+            "index.html", auto_browser_download=cfg().auto_browser_download
+        )
 
     @app.get("/healthz")
     def healthz():

@@ -164,9 +164,11 @@ class Settings:
     filename_max_chars: int
     filename_max_bytes: int
     write_thumbnails: bool
+    auto_browser_download: bool
 
     # History and retention.
     history_limit: int
+    delete_untracked: bool
 
     # Concurrency and resource limits.
     max_downloads: int
@@ -278,7 +280,9 @@ def load_settings() -> Settings:
         filename_max_chars=_int("FILENAME_MAX_CHARS", 100, minimum=16, maximum=200),
         filename_max_bytes=_int("FILENAME_MAX_BYTES", 180, minimum=32, maximum=255),
         write_thumbnails=_flag("WRITE_THUMBNAILS", True),
+        auto_browser_download=_flag("AUTO_BROWSER_DOWNLOAD", False),
         history_limit=_int("HISTORY_LIMIT", 100, minimum=1, maximum=1000),
+        delete_untracked=_flag("DELETE_UNTRACKED", False),
         max_downloads=_int("MAX_DOWNLOADS", 3, minimum=1, maximum=32),
         max_probes=_int("MAX_PROBES", 4, minimum=1, maximum=32),
         max_storage_bytes=_optional_bytes("MAX_STORAGE_BYTES"),
