@@ -227,7 +227,13 @@ def test_retention_skips_a_job_that_changed_state_after_the_snapshot(engine, sto
     assert (settings.download_dir / name).exists()
 
 
-def test_unreferenced_media_is_cleaned_but_live_files_are_kept(engine, store, settings):
+def test_unreferenced_media_is_reported_never_deleted(engine, store, settings):
+    """Untracked files in the download root survive the sweep, old or young.
+
+    The old implementation deleted any 32-hex-named file past a grace period
+    even with retention and quotas disabled — unacceptable on a NAS library
+    where the database may be gone entirely.
+    """
     referenced = "8" * 32
     _insert(store, referenced)
     (settings.download_dir / f"{referenced}.mp4").write_bytes(b"x")
@@ -244,10 +250,13 @@ def test_unreferenced_media_is_cleaned_but_live_files_are_kept(engine, store, se
     young.write_bytes(b"z")
 
     sweeper = RetentionSweeper(settings, store)
-    assert sweeper.sweep()["stray_files"] == 1
-    assert not stray.exists()
+    result = sweeper.sweep()
+    assert result["stray_files"] == 0
+    assert stray.exists(), "an old untracked file was deleted"
     assert young.exists(), "a just-renamed file must not be swept"
     assert (settings.download_dir / f"{referenced}.mp4").exists()
+    assert stray.name in result["untracked"]
+    assert young.name in result["untracked"]
 
 
 # -- the SSRF guard covers resume too ------------------------------------

@@ -1,10 +1,18 @@
 """Storage quotas and retention.
 
 The rule this module exists to enforce: only a *completed* job's media is ever
-removed automatically. A job that failed, was cancelled, or was interrupted by
-a restart keeps its partial file, because that file is exactly what a resume
-needs; sweeping it would turn "resume" into "start over" without telling
-anyone. The job row survives too, so the history still lists what was removed.
+removed automatically, and only while retention/quota settings ask for it —
+both are disabled by default because the download directory is often a permanent
+NAS library. A job that failed, was cancelled, or was interrupted by a restart
+keeps its partial file, because that file is exactly what a resume needs.
+
+Files in the download root that no job row references are *reported*, never
+deleted: a filename pattern alone never proves ownership, and a lost or wiped
+database must not turn into wiped media. Destructive cleanup of untracked files
+only runs when ``RECLIP_DELETE_UNTRACKED=1`` is set explicitly *and* the
+database still holds the job row in ``deleted`` state, which is the only
+ownership evidence accepted. The job row survives quota/TTL expiry too, so the
+history still lists what was removed.
 """
 
 from __future__ import annotations
@@ -14,11 +22,14 @@ import shutil
 import threading
 import time
 
+from . import filenames
+
 
 log = logging.getLogger(__name__)
 
 COMPLETED = "completed"
-# Grace period before an unreferenced file in the download root is removed.
+# Grace period before an unreferenced file may be removed even when the
+# operator explicitly enabled destructive cleanup.
 STRAY_GRACE_SECONDS = 300.0
 
 
@@ -61,8 +72,17 @@ class RetentionSweeper:
                     result["bytes_freed"] += freed
                     result["quota_exceeded"] = True
 
-        result["orphans"] = self._clean_orphans()
-        result["stray_files"] = self._clean_stray_files()
+        orphans_removed, orphans_untracked = self._clean_orphans()
+        strays_removed, strays_untracked = self._clean_stray_files()
+        result["orphans"] = orphans_removed
+        result["stray_files"] = strays_removed
+        result["untracked"] = sorted(orphans_untracked + strays_untracked)
+        if result["untracked"]:
+            log.info(
+                "retention: %d untracked file(s)/dir(s) in %s reported but kept: %s",
+                len(result["untracked"]), self.settings.download_dir,
+                ", ".join(result["untracked"]),
+            )
         return result
 
     def storage_usage(self):
@@ -165,58 +185,81 @@ class RetentionSweeper:
         return freed
 
     def _clean_orphans(self):
-        """Remove working directories that no live job owns."""
+        """Account for working directories in ``.incoming`` that no live job owns.
+
+        Returns ``(removed, untracked)``. Nothing is removed unless
+        ``delete_untracked`` is enabled *and* the database proves the directory
+        belonged to a deleted job; a directory with no row (for example after
+        database loss) is only reported, because it may hold the partial file
+        a resume needs.
+        """
         incoming = self.settings.download_dir / ".incoming"
         if not incoming.is_dir():
-            return 0
+            return 0, []
         removed = 0
-        for entry in incoming.iterdir():
+        untracked = []
+        for entry in sorted(incoming.iterdir()):
             if not entry.is_dir():
                 continue
             job = self.store.get(entry.name)
-            # A directory with no row, or one whose job was deleted, is litter.
             if job is not None and job["state"] != "deleted":
-                continue
-            shutil.rmtree(entry, ignore_errors=True)
-            removed += 1
-        return removed
+                continue  # a live job's working directory
+            if (job is not None and self.settings.delete_untracked):
+                shutil.rmtree(entry, ignore_errors=True)
+                removed += 1
+            else:
+                # No row, or cleanup not explicitly enabled: report, never delete.
+                untracked.append(f".incoming/{entry.name}")
+        return removed, untracked
 
     def _clean_stray_files(self):
-        """Remove media in the download root that no job row references.
+        """Account for files in the download root that no job row references.
 
-        A crash between the finalising rename and the database write would
-        otherwise leave a complete file that nothing will ever serve, delete or
-        account for. Files younger than the grace period are left alone so a
-        download that is mid-rename is never touched.
+        Returns ``(removed, untracked)``. A crash between the finalising rename
+        and the database write leaves a complete file here, and a NAS holds
+        plenty of files ReClip never wrote — so by default nothing is deleted
+        and every untracked file is reported instead. Deletion requires the
+        explicit ``delete_untracked`` flag *and* a database row in ``deleted``
+        state whose id the filename carries: the name alone never proves
+        ownership, and with the database gone no file is ever touched.
         """
         root = self.settings.download_dir
         if not root.is_dir():
-            return 0
+            return 0, []
         now = self.clock()
         removed = 0
-        for path in root.iterdir():
+        untracked = []
+        for path in sorted(root.iterdir()):
             if not path.is_file():
                 continue
-            stem = path.stem
-            if stem.endswith("-thumb"):
-                stem = stem[: -len("-thumb")]
-            job_id = stem.split(".")[0]
-            if len(job_id) != 32:
-                continue
-            try:
-                if now - path.stat().st_mtime < STRAY_GRACE_SECONDS:
-                    continue
-            except OSError:
+            job_id = filenames.job_id_of_stored_name(path.name)
+            if job_id is None:
+                untracked.append(path.name)
                 continue
             job = self.store.get(job_id)
-            referenced = job is not None and path.name in {
+            if job is not None and path.name in {
                 job.get("final_relpath"), job.get("thumbnail_relpath"),
-            }
-            if referenced:
+            }:
+                continue  # referenced by a live row
+            if job is not None and job["state"] != "deleted":
+                # A live job's own file (e.g. an interrupted finalization whose
+                # row write was lost): keep it and report it.
+                untracked.append(path.name)
                 continue
-            try:
-                path.unlink()
-                removed += 1
-            except OSError:
-                log.warning("could not remove stray file %s", path)
-        return removed
+            if job is not None and self.settings.delete_untracked:
+                try:
+                    if now - path.stat().st_mtime < STRAY_GRACE_SECONDS:
+                        untracked.append(path.name)
+                        continue
+                except OSError:
+                    untracked.append(path.name)
+                    continue
+                try:
+                    path.unlink()
+                    removed += 1
+                    continue
+                except OSError:
+                    log.warning("could not remove stray file %s", path)
+            # No row (database loss) or cleanup not enabled: report only.
+            untracked.append(path.name)
+        return removed, untracked

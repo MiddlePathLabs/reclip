@@ -211,14 +211,41 @@ def test_quota_is_not_applied_when_unset(engine, settings, store):
     assert sweeper.sweep()["expired"] == 0
 
 
-def test_orphan_directories_are_removed(engine, settings, store):
+def test_orphan_directories_are_reported_not_deleted_by_default(engine, settings, store):
+    """An .incoming dir with no row may hold a resume's partial file: keep it."""
     stray = settings.download_dir / ".incoming" / ("0" * 32)
     stray.mkdir(parents=True)
     (stray / "media.mp4.part").write_bytes(b"x")
 
     sweeper = RetentionSweeper(settings, store)
-    assert sweeper.sweep()["orphans"] == 1
+    result = sweeper.sweep()
+    assert result["orphans"] == 0
+    assert stray.exists()
+    assert f".incoming/{'0' * 32}" in result["untracked"]
+
+
+def test_orphan_directory_of_a_deleted_job_is_removed_only_when_opted_in(engine, settings, store):
+    job_id = "0" * 32
+    store.create(
+        job_id, source_url="https://example.com/v", title="t", uploader=None,
+        duration=None, format_choice="mp4", requested_format_id=None,
+        playlist_index=None, plan={"format_selector": "137"},
+    )
+    store.set_state(job_id, "failed")
+    assert store.begin_delete(job_id)
+    store.finish_delete(job_id)
+    stray = settings.download_dir / ".incoming" / job_id
+    stray.mkdir(parents=True)
+    (stray / "media.mp4.part").write_bytes(b"x")
+
+    # Even with the flag on, a directory with no row is never removed.
+    unknown = settings.download_dir / ".incoming" / ("f" * 32)
+    unknown.mkdir(parents=True)
+    opt_in = dataclasses.replace(settings, delete_untracked=True)
+    result = RetentionSweeper(opt_in, store).sweep()
+    assert result["orphans"] == 1
     assert not stray.exists()
+    assert unknown.exists()
 
 
 def test_working_directories_of_live_jobs_are_kept(engine, settings, store, monkeypatch):
